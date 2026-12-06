@@ -29,7 +29,13 @@ export default async function api(req: FunctionRequest, res: FunctionResponse) {
   const body = req.body === undefined || ["GET", "HEAD"].includes(method)
     ? undefined
     : typeof req.body === "string" ? req.body : JSON.stringify(req.body);
-  const request = new Request(new URL(req.url || "/api", `${protocol}://${host}`), {
+  const requestUrl = new URL(req.url || "/api", `${protocol}://${host}`);
+  const apiPath = requestUrl.searchParams.get("__api_path");
+  if (apiPath !== null) {
+    requestUrl.pathname = apiPath ? `/api/${apiPath}` : "/api";
+    requestUrl.searchParams.delete("__api_path");
+  }
+  const request = new Request(requestUrl, {
     method,
     headers,
     ...(body === undefined ? {} : { body }),

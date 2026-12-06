@@ -1,9 +1,29 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import vercelApi from "../api/index.ts";
 import { createApiHandler } from "../server/rbac.ts";
 
 const api = createApiHandler({ demoAuthEnabled: true, sessionSecret: "test-secret-with-at-least-thirty-two-characters" });
 const baseUrl = "http://localhost";
+
+class TestResponse {
+  statusCode = 0;
+  headers: Record<string, string> = {};
+  body = "";
+
+  status(code: number) {
+    this.statusCode = code;
+    return this;
+  }
+
+  setHeader(name: string, value: string) {
+    this.headers[name] = value;
+  }
+
+  send(body: string) {
+    this.body = body;
+  }
+}
 
 async function call(path: string, method = "GET", cookie?: string, body?: unknown) {
   const headers = new Headers();
@@ -19,6 +39,18 @@ async function call(path: string, method = "GET", cookie?: string, body?: unknow
   });
   return api(request);
 }
+
+test("Vercel adapter routes nested API paths through the shared handler", async () => {
+  const response = new TestResponse();
+  await vercelApi({
+    method: "GET",
+    url: "/api?__api_path=auth/session",
+    headers: { host: "localhost" },
+  }, response);
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.headers["content-type"], "application/json; charset=utf-8");
+  assert.deepEqual(JSON.parse(response.body), { user: null, demoOnly: true });
+});
 
 test("demo sessions and server-side role checks enforce least privilege", async () => {
   const anonymousActivity = await call("/api/activity");
