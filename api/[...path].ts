@@ -1,4 +1,4 @@
-import { createApiHandler } from "../server/rbac";
+import { createApiHandler } from "../server/rbac.ts";
 
 const sessionSecret = process.env.DEMO_SESSION_SECRET;
 const handler = createApiHandler({
