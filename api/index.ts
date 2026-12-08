@@ -1,10 +1,6 @@
 import { createApiHandler } from "../server/rbac.ts";
 
-const sessionSecret = process.env.DEMO_SESSION_SECRET;
-const handler = createApiHandler({
-  demoAuthEnabled: process.env.DEMO_AUTH_ENABLED === "true" && Boolean(sessionSecret && sessionSecret.length >= 32),
-  sessionSecret,
-});
+const handler = createApiHandler();
 
 type FunctionRequest = {
   method?: string;

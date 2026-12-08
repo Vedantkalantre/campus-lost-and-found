@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import vercelApi from "../api/index.ts";
-import { campusRoles, hasPermission } from "../shared/permissions.ts";
+import { campusRoles, hasPermission, type CampusRole } from "../shared/permissions.ts";
 import { createApiHandler } from "../server/rbac.ts";
 
-const api = createApiHandler({ demoAuthEnabled: true, sessionSecret: "test-secret-with-at-least-thirty-two-characters" });
+const api = createApiHandler();
 const baseUrl = "http://localhost";
 
 class TestResponse {
@@ -26,31 +26,28 @@ class TestResponse {
   }
 }
 
-async function call(path: string, method = "GET", cookie?: string, body?: unknown) {
+async function call(path: string, method = "GET", role?: CampusRole, body?: unknown) {
   const headers = new Headers();
-  if (cookie) headers.set("cookie", cookie);
+  if (role) headers.set("x-demo-role", role);
   if (!["GET", "HEAD"].includes(method)) headers.set("origin", baseUrl);
-  if (body !== undefined) {
-    headers.set("content-type", "application/json");
-  }
-  const request = new Request(`${baseUrl}${path}`, {
+  if (body !== undefined) headers.set("content-type", "application/json");
+  return api(new Request(`${baseUrl}${path}`, {
     method,
     headers,
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-  });
-  return api(request);
+  }));
 }
 
-test("Vercel adapter routes nested API paths through the shared handler", async () => {
+test("Vercel adapter routes public listing requests through the shared handler", async () => {
   const response = new TestResponse();
   await vercelApi({
     method: "GET",
-    url: "/api?__api_path=auth/session",
+    url: "/api?__api_path=listings",
     headers: { host: "localhost" },
   }, response);
   assert.equal(response.statusCode, 200);
   assert.equal(response.headers["content-type"], "application/json; charset=utf-8");
-  assert.deepEqual(JSON.parse(response.body), { user: null, demoOnly: true });
+  assert.ok(JSON.parse(response.body).listings.length > 0);
 });
 
 test("the shared role matrix grants only the role-specific capabilities", () => {
@@ -65,32 +62,25 @@ test("the shared role matrix grants only the role-specific capabilities", () => 
   assert.equal(hasPermission(null, "browseListings"), false);
 });
 
-test("demo sessions and server-side role checks enforce least privilege", async () => {
-  const anonymousActivity = await call("/api/activity");
-  assert.equal(anonymousActivity.status, 401);
-
-  const login = await call("/api/auth/demo", "POST", undefined, { accountId: "demo-student", role: "Admin" });
-  assert.equal(login.status, 200);
-  const loginBody = await login.json() as { user: { role: string } };
-  assert.equal(loginBody.user.role, "Student");
-  const cookie = login.headers.get("set-cookie")?.split(";")[0];
-  assert.ok(cookie);
-
-  assert.equal((await call("/api/admin/overview", "GET", cookie)).status, 403);
-  assert.equal((await call("/api/staff/items/2/status", "POST", cookie, { status: "Transferred" })).status, 403);
-  assert.equal((await call("/api/admin/users/demo-student", "PATCH", cookie, { role: "Admin" })).status, 403);
-  assert.equal((await call("/api/listings", "POST", undefined, { name: "Anonymous", role: "Admin" })).status, 401);
-  assert.equal((await call("/api/listings", "POST", cookie, {
-    name: "Student department report",
+test("browser-selected demo roles drive workflows without sign-in", async () => {
+  assert.equal((await call("/api/activity")).status, 200);
+  assert.equal((await call("/api/admin/overview", "GET", "Student")).status, 403);
+  assert.equal((await call("/api/admin/overview", "GET", "Teacher")).status, 403);
+  assert.equal((await call("/api/admin/overview", "GET", "Staff")).status, 403);
+  assert.equal((await call("/api/staff/assigned", "GET", "Student")).status, 403);
+  assert.equal((await call("/api/staff/items/2/status", "POST", "Student", { status: "Transferred" })).status, 403);
+  assert.equal((await call("/api/admin/users/demo-student", "PATCH", "Student", { role: "Admin" })).status, 403);
+  assert.equal((await call("/api/listings", "POST", "Student", {
+    name: "Student class notebook",
     category: "Study materials",
     location: "Library",
     date: "2026-01-01",
-    description: "A student attempts a report on behalf of their class.",
+    description: "Student should not submit for a class.",
     type: "Lost",
-    onBehalfOf: "Computer Science class",
+    onBehalfOf: "Computer Science division",
   })).status, 403);
 
-  const created = await call("/api/listings", "POST", cookie, {
+  const created = await call("/api/listings", "POST", "Student", {
     name: "Demo test notebook",
     category: "Study materials",
     location: "Library",
@@ -107,20 +97,17 @@ test("demo sessions and server-side role checks enforce least privilege", async 
   assert.equal("ownerId" in publicCreatedListing, false);
   assert.equal("assignedOffice" in publicCreatedListing, false);
   assert.equal("onBehalfOf" in publicCreatedListing, false);
-  assert.equal((await call(`/api/listings/${createdBody.listing.id}`, "PATCH", cookie, { status: "Returned" })).status, 200);
-  assert.equal((await call("/api/listings/2", "PATCH", cookie, { status: "Returned" })).status, 403);
+  assert.equal((await call(`/api/listings/${createdBody.listing.id}`, "PATCH", "Student", { status: "Returned" })).status, 200);
+  assert.equal((await call("/api/listings/2", "PATCH", "Student", { status: "Returned" })).status, 403);
 
-  const claimResponse = await call("/api/listings/2/claims", "POST", cookie, { distinguishingDetail: "A small scratch on the inside of the case." });
+  const claimResponse = await call("/api/listings/2/claims", "POST", "Student", { distinguishingDetail: "A small scratch on the inside of the case." });
   assert.equal(claimResponse.status, 201);
-  const duplicateClaim = await call("/api/listings/2/claims", "POST", cookie, { distinguishingDetail: "Another distinguishing feature on the case." });
+  const duplicateClaim = await call("/api/listings/2/claims", "POST", "Student", { distinguishingDetail: "Another distinguishing feature on the case." });
   assert.equal(duplicateClaim.status, 409);
   const claimBody = await claimResponse.json() as { claim: { id: number } };
 
-  const teacherLogin = await call("/api/auth/demo", "POST", undefined, { accountId: "demo-teacher" });
-  const teacherCookie = teacherLogin.headers.get("set-cookie")?.split(";")[0];
-  assert.ok(teacherCookie);
-  assert.equal((await call("/api/admin/overview", "GET", teacherCookie)).status, 403);
-  assert.equal((await call("/api/listings", "POST", teacherCookie, {
+  assert.equal((await call("/api/admin/overview", "GET", "Teacher")).status, 403);
+  const teacherReport = await call("/api/listings", "POST", "Teacher", {
     name: "Class notebook",
     category: "Study materials",
     location: "Library",
@@ -128,76 +115,63 @@ test("demo sessions and server-side role checks enforce least privilege", async 
     description: "Notebook reported on behalf of a class.",
     type: "Lost",
     onBehalfOf: "Computer Science division",
-  })).status, 201);
-  assert.equal((await call("/api/listings", "POST", cookie, {
-    name: "Student class notebook",
-    category: "Study materials",
-    location: "Library",
-    date: "2026-01-01",
-    description: "Student should not submit for a class.",
-    type: "Lost",
-    onBehalfOf: "Computer Science division",
-  })).status, 403);
+  });
+  assert.equal(teacherReport.status, 201);
 
-  const staffLogin = await call("/api/auth/demo", "POST", undefined, { accountId: "demo-staff" });
-  const staffCookie = staffLogin.headers.get("set-cookie")?.split(";")[0];
-  assert.ok(staffCookie);
-  const assignedResponse = await call("/api/staff/assigned", "GET", staffCookie);
+  const assignedResponse = await call("/api/staff/assigned", "GET", "Staff");
   assert.equal(assignedResponse.status, 200);
   const assigned = await assignedResponse.json() as { items: Array<{ id: number }> };
   assert.deepEqual(assigned.items.map((item) => item.id).sort(), [2, 4]);
-  assert.equal((await call("/api/staff/items/2/status", "POST", staffCookie, { status: "Transferred" })).status, 200);
-  assert.equal((await call("/api/listings/2", "PATCH", staffCookie, { status: "Returned" })).status, 403);
-  assert.equal((await call(`/api/claims/${claimBody.claim.id}/messages`, "POST", staffCookie, { message: "I have the item at the student services desk." })).status, 201);
-  assert.equal((await call(`/api/claims/${claimBody.claim.id}/messages`, "POST", cookie, { message: "I can meet at the student services desk." })).status, 201);
-  const privateActivity = await call("/api/activity", "GET", cookie);
+  assert.equal((await call("/api/staff/items/2/status", "POST", "Staff", { status: "Transferred" })).status, 200);
+  assert.equal((await call("/api/listings/2", "PATCH", "Staff", { status: "Returned" })).status, 403);
+  assert.equal((await call(`/api/claims/${claimBody.claim.id}/messages`, "POST", "Staff", { message: "I have the item at the student services desk." })).status, 201);
+  assert.equal((await call(`/api/claims/${claimBody.claim.id}/messages`, "POST", "Student", { message: "I can meet at the student services desk." })).status, 201);
+  const privateActivity = await call("/api/activity", "GET", "Student");
   const privateActivityBody = await privateActivity.json() as { claims: Array<{ messages: Array<{ body: string }> }> };
   assert.equal(privateActivityBody.claims[0].messages.length, 3);
   assert.equal(privateActivityBody.claims[0].messages[1].body, "I have the item at the student services desk.");
-  assert.equal((await call("/api/admin/overview", "GET", staffCookie)).status, 403);
+  assert.equal((await call("/api/admin/overview", "GET", "Staff")).status, 403);
 
-  const adminLogin = await call("/api/auth/demo", "POST", undefined, { accountId: "demo-admin" });
-  const adminCookie = adminLogin.headers.get("set-cookie")?.split(";")[0];
-  assert.ok(adminCookie);
-  assert.equal((await call("/api/listings/2", "PATCH", adminCookie, { status: "Returned" })).status, 200);
-  assert.equal((await call("/api/listings/2", "PATCH", adminCookie, {
+  assert.equal((await call("/api/listings/2", "PATCH", "Admin", { status: "Returned" })).status, 200);
+  assert.equal((await call("/api/listings/2", "PATCH", "Admin", {
     name: "Admin-reviewed earbuds case",
     category: "Electronics",
     location: "Library",
     date: "2026-01-01",
     description: "Admin-reviewed description with no public personal contact details.",
   })).status, 200);
-  const overview = await call("/api/admin/overview", "GET", adminCookie);
+  const overview = await call("/api/admin/overview", "GET", "Admin");
   assert.equal(overview.status, 200);
   const overviewBody = await overview.json() as { audit: Array<{ action: string }> };
   assert.ok(overviewBody.audit.some((entry) => entry.action.startsWith("status_")));
   assert.ok(overviewBody.audit.some((entry) => entry.action === "edited_listing"));
-  assert.equal((await call("/api/admin/listings/2", "PATCH", adminCookie, { action: "hide" })).status, 200);
+  assert.equal((await call("/api/admin/listings/2", "PATCH", "Admin", { action: "hide" })).status, 200);
   const hiddenListingResponse = await call("/api/listings");
   const hiddenListingBody = await hiddenListingResponse.json() as { listings: Array<{ id: number }> };
   assert.equal(hiddenListingBody.listings.some((item) => item.id === 2), false);
-  assert.equal((await call("/api/admin/listings/2", "PATCH", adminCookie, { action: "restore" })).status, 200);
-  assert.equal((await call("/api/admin/listings/2", "PATCH", adminCookie, {
-    name: "Reviewed earbuds case",
-    category: "Electronics",
-    location: "Library",
-    description: "Admin-reviewed description with no public personal contact details.",
-  })).status, 200);
-  assert.equal((await call(`/api/admin/claims/${claimBody.claim.id}`, "PATCH", adminCookie, { status: "Accepted" })).status, 200);
-  const config = await call("/api/admin/config", "PATCH", adminCookie, {
+  assert.equal((await call("/api/admin/listings/2", "PATCH", "Admin", { action: "restore" })).status, 200);
+  assert.equal((await call(`/api/admin/claims/${claimBody.claim.id}`, "PATCH", "Admin", { status: "Accepted" })).status, 200);
+  assert.equal((await call("/api/admin/users/demo-admin", "PATCH", "Admin", { role: "Student" })).status, 409);
+
+  const config = await call("/api/admin/config", "PATCH", "Admin", {
     categories: ["Bags", "Electronics", "Keys", "Personal items", "Study materials", "Clothing", "Other", "Instruments"],
     locations: ["Library", "Student cafeteria", "Sports complex", "Academic Block A", "Engineering labs", "Main entrance", "Other"],
     requireApproval: true,
   });
   assert.equal(config.status, 200);
-  assert.equal((await call("/api/admin/users/demo-admin", "PATCH", adminCookie, { role: "Student" })).status, 409);
-  const roleChange = await call("/api/admin/users/demo-student", "PATCH", adminCookie, { role: "Teacher" });
-  assert.equal(roleChange.status, 200);
-  const refreshedSession = await call("/api/auth/session", "GET", cookie);
-  const refreshedBody = await refreshedSession.json() as { user: { role: string } | null };
-  assert.ok(refreshedBody.user);
-  assert.equal(refreshedBody.user.role, "Teacher");
-  const pendingReviewReport = await call("/api/listings", "POST", cookie, {
+  assert.equal((await call("/api/admin/users/demo-student", "PATCH", "Admin", { role: "Teacher" })).status, 200);
+  const roleAssignments = await call("/api/admin/overview", "GET", "Admin");
+  const assignmentsBody = await roleAssignments.json() as { users: Array<{ id: string; role: CampusRole }> };
+  assert.equal(assignmentsBody.users.find((account) => account.id === "demo-student")?.role, "Teacher");
+  assert.equal(assignmentsBody.users.find((account) => account.id === "demo-teacher")?.role, "Student");
+  const roleActivity = await call("/api/activity", "GET", "Teacher");
+  const teacherActivity = await roleActivity.json() as { reports: Array<{ id: number }> };
+  assert.ok(teacherActivity.reports.some((report) => report.id === createdBody.listing.id));
+  const studentActivity = await call("/api/activity", "GET", "Student");
+  const currentStudentActivity = await studentActivity.json() as { reports: Array<{ id: number }> };
+  assert.equal(currentStudentActivity.reports.some((report) => report.id === createdBody.listing.id), false);
+
+  const pendingReviewReport = await call("/api/listings", "POST", "Teacher", {
     name: "Instrument found",
     category: "Instruments",
     location: "Library",
@@ -209,28 +183,26 @@ test("demo sessions and server-side role checks enforce least privilege", async 
   assert.equal(pendingReviewReport.status, 201);
   const pendingReviewBody = await pendingReviewReport.json() as { listing: { hidden: boolean } };
   assert.equal(pendingReviewBody.listing.hidden, true);
-  const pendingOverview = await call("/api/admin/overview", "GET", adminCookie);
+  const pendingOverview = await call("/api/admin/overview", "GET", "Admin");
   const pendingOverviewBody = await pendingOverview.json() as { listings: Array<{ name: string; hidden: boolean }> };
   assert.equal(pendingOverviewBody.listings.find((item) => item.name === "Instrument found")?.hidden, true);
-
-  assert.equal((await call("/api/auth/logout", "POST", cookie)).status, 200);
-  assert.equal((await call("/api/activity", "GET", cookie)).status, 401);
 });
 
-test("mutating requests require a same-origin header", async () => {
-  const response = await api(new Request(`${baseUrl}/api/auth/logout`, { method: "POST" }));
-  assert.equal(response.status, 403);
-});
+test("mutating requests remain same-origin and no sign-in/session routes remain", async () => {
+  const crossOrigin = await api(new Request(`${baseUrl}/api/listings`, { method: "POST" }));
+  assert.equal(crossOrigin.status, 403);
 
-test("demo account sign-in is disabled when the handler is configured for production", async () => {
-  const productionApi = createApiHandler({ demoAuthEnabled: false, sessionSecret: "test-secret-with-at-least-thirty-two-characters" });
-  const accountsResponse = await productionApi(new Request(`${baseUrl}/api/auth/demo-accounts`));
-  assert.equal(accountsResponse.status, 200);
-  assert.deepEqual(await accountsResponse.json(), { accounts: [], enabled: false, demoOnly: true });
-  const response = await productionApi(new Request(`${baseUrl}/api/auth/demo`, {
-    method: "POST",
-    headers: { "content-type": "application/json", origin: baseUrl },
-    body: JSON.stringify({ accountId: "demo-admin" }),
+  const invalidRole = await api(new Request(`${baseUrl}/api/activity`, {
+    headers: { "x-demo-role": "Root" },
   }));
-  assert.equal(response.status, 503);
+  assert.equal(invalidRole.status, 400);
+
+  for (const path of ["/api/auth/session", "/api/auth/demo-accounts"]) {
+    assert.equal((await api(new Request(`${baseUrl}${path}`))).status, 404);
+  }
+  const oldSignInRoute = await api(new Request(`${baseUrl}/api/auth/demo`, {
+    method: "POST",
+    headers: { origin: baseUrl },
+  }));
+  assert.equal(oldSignInRoute.status, 404);
 });

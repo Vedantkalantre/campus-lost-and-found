@@ -17,7 +17,6 @@ import {
   EyeOff,
   Filter,
   Heart,
-  LogOut,
   MapPin,
   Menu,
   Search,
@@ -28,8 +27,8 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { hasPermission } from "../shared/permissions";
-import { apiPost, apiRequest, type CampusRole, type DemoUser, type Listing, type ListingType, type UserActivity } from "./api";
+import { campusRoles, hasPermission, type CampusRole } from "../shared/permissions";
+import { apiPost, apiRequest, getDemoRole, saveDemoRole, type DemoUser, type Listing, type ListingType, type UserActivity } from "./api";
 
 type Page = "home" | "browse" | "about" | "dashboard" | "admin";
 
@@ -41,6 +40,16 @@ function dateDaysAgo(days: number) {
 
 const categories = ["All categories", "Bags", "Electronics", "Keys", "Personal items", "Study materials", "Clothing", "Other"];
 const locations = ["All campus locations", "Library", "Student cafeteria", "Sports complex", "Academic Block A", "Engineering labs", "Main entrance", "Other"];
+
+function demoUserForRole(role: CampusRole): DemoUser {
+  return {
+    id: `demo-${role.toLowerCase()}`,
+    displayName: `Demo ${role}`,
+    role,
+    ...(role === "Teacher" ? { department: "Computer Science" } : {}),
+    ...(role === "Staff" ? { department: "student-services" } : {}),
+  };
+}
 
 function formatDate(value: string) {
   return new Date(`${value}T12:00:00`).toLocaleDateString("en", { month: "short", day: "numeric" });
@@ -76,15 +85,10 @@ function App() {
   const [locationOptions, setLocationOptions] = useState(locations.slice(1));
   const [listingsLoading, setListingsLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
-  const [user, setUser] = useState<DemoUser | null>(null);
-  const [authLoading, setAuthLoading] = useState(true);
-  const [signInOpen, setSignInOpen] = useState(false);
+  const [user, setUser] = useState<DemoUser>(() => demoUserForRole(getDemoRole()));
   const [selectedId, setSelectedId] = useState<number | null>(() => listingIdFromPath(window.location.pathname));
   const [reportType, setReportType] = useState<ListingType>("Lost");
   const [reportOpen, setReportOpen] = useState(false);
-  const [pendingReport, setPendingReport] = useState<ListingType | null>(null);
-  const [pendingClaimId, setPendingClaimId] = useState<number | null>(null);
-  const [claimPromptId, setClaimPromptId] = useState<number | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [typeFilter, setTypeFilter] = useState<"All" | ListingType>("All");
@@ -102,36 +106,24 @@ function App() {
     setLoadError("");
   }
 
-  async function refreshSession() {
-    const result = await apiRequest<{ user: DemoUser | null }>("/api/auth/session");
-    setUser(result.user);
-    return result.user;
-  }
-
   useEffect(() => {
     const load = async () => {
-      const [sessionResult, listingsResult] = await Promise.allSettled([
-        refreshSession(),
-        refreshListings(),
-      ]);
-      if (sessionResult.status === "rejected") setUser(null);
-      if (listingsResult.status === "rejected") setLoadError("We couldn't load the community board. Check your connection and try again.");
-      setAuthLoading(false);
-      setListingsLoading(false);
+      try {
+        await refreshListings();
+      } catch {
+        setLoadError("We couldn't load the community board. Check your connection and try again.");
+      } finally {
+        setListingsLoading(false);
+      }
     };
     void load();
     const handlePopState = () => {
       setPage(pageFromPath(window.location.pathname));
       setSelectedId(listingIdFromPath(window.location.pathname));
     };
-    const handleFocus = () => {
-      void refreshSession().catch(() => notify("We couldn't refresh your sign-in state. Reload the page before using protected actions."));
-    };
     window.addEventListener("popstate", handlePopState);
-    window.addEventListener("focus", handleFocus);
     return () => {
       window.removeEventListener("popstate", handlePopState);
-      window.removeEventListener("focus", handleFocus);
     };
   }, []);
 
@@ -171,51 +163,23 @@ function App() {
   }
 
   function openReport(type: ListingType) {
-    if (!user) {
-      setPendingReport(type);
-      setSignInOpen(true);
-      setMobileMenuOpen(false);
-      return;
-    }
     setReportType(type);
     setReportOpen(true);
     setMobileMenuOpen(false);
   }
 
+  function changeDemoRole(role: CampusRole) {
+    const saved = saveDemoRole(role);
+    setUser(demoUserForRole(role));
+    setMobileMenuOpen(false);
+    notify(saved
+      ? `Demo role changed to ${role}.`
+      : `Demo role changed to ${role}, but this browser couldn't save it for your next visit.`);
+  }
+
   function notify(message: string) {
     setToast(message);
     window.setTimeout(() => setToast(""), 3800);
-  }
-
-  async function signIn(accountId: string) {
-    try {
-      const result = await apiPost<{ user: DemoUser }>("/api/auth/demo", { accountId });
-      setUser(result.user);
-      setSignInOpen(false);
-      notify(`Signed in as ${result.user.role}. Demo account only.`);
-      if (pendingReport) {
-        setReportType(pendingReport);
-        setReportOpen(true);
-        setPendingReport(null);
-      }
-      if (pendingClaimId !== null) {
-        setClaimPromptId(pendingClaimId);
-        setPendingClaimId(null);
-      }
-    } catch (error) {
-      notify(error instanceof Error ? error.message : "Sign-in failed. Try again.");
-    }
-  }
-
-  async function signOut() {
-    try {
-      await apiPost("/api/auth/logout");
-      setUser(null);
-      if (page === "dashboard" || page === "admin") navigate("home");
-      notify("You’re signed out.");
-    } catch (error) {
-      notify(error instanceof Error ? error.message : "Sign-out failed. Try again.");
-    }
   }
 
   async function submitReport(event: FormEvent<HTMLFormElement>) {
@@ -255,9 +219,9 @@ function App() {
     <div className="app-shell">
       <div className="demo-banner">
         <Sparkles size={14} aria-hidden="true" />
-        <span>Role-based demo</span>
+        <span>Demo role switcher</span>
         <span className="banner-divider">·</span>
-        Demo accounts are a prototype convenience, not proof of campus membership.
+        Choose freely; roles aren't verified identities.
       </div>
       <header className="site-header">
         <div className="header-inner">
@@ -272,17 +236,15 @@ function App() {
             {hasPermission(user, "viewOwnActivity") && <button className={page === "dashboard" ? "nav-link active" : "nav-link"} onClick={() => navigate("dashboard")}>My dashboard</button>}
             {hasPermission(user, "viewAdminOverview") && <button className={page === "admin" ? "nav-link active" : "nav-link"} onClick={() => navigate("admin")}>Admin</button>}
             <div className="mobile-nav-actions">
-              {user && <span className="mobile-role-label">Signed in as {user.role} · demo</span>}
+              <DemoRoleSwitcher role={user.role} onChange={changeDemoRole} />
               <button className="button button-outline" onClick={() => openReport("Lost")}>Report lost</button>
               <button className="button button-primary" onClick={() => openReport("Found")}>Report found <ArrowRight size={16} /></button>
-              {!user && <button className="button button-outline" onClick={() => setSignInOpen(true)}>Sign in</button>}
-              {user && <button className="button button-outline mobile-signout" onClick={() => void signOut()}><LogOut size={15} /> Sign out</button>}
             </div>
           </nav>
           <div className="header-actions">
             <button className="button button-outline" onClick={() => openReport("Lost")}>Report lost</button>
             <button className="button button-primary" onClick={() => openReport("Found")}>Report found <ArrowRight size={16} /></button>
-            {user ? <AccountMenu user={user} onDashboard={() => navigate("dashboard")} onSignOut={signOut} /> : <button className="button button-outline sign-in-button" onClick={() => setSignInOpen(true)} disabled={authLoading}>Sign in</button>}
+            <DemoRoleSwitcher role={user.role} onChange={changeDemoRole} />
           </div>
           <button className="menu-toggle" onClick={() => setMobileMenuOpen((open) => !open)} aria-label={mobileMenuOpen ? "Close menu" : "Open menu"} aria-expanded={mobileMenuOpen}>
             {mobileMenuOpen ? <X size={21} /> : <Menu size={21} />}
@@ -296,16 +258,12 @@ function App() {
         ) : listingsLoading ? (
           <div className="container loading-state" role="status">Loading the community board…</div>
         ) : page === "dashboard" ? (
-          hasPermission(user, "viewOwnActivity") && user ? <DashboardPage user={user} categories={categoryOptions} locations={locationOptions} onNotify={notify} onRefresh={refreshListings} onReport={openReport} /> : <ForbiddenPage signedIn={Boolean(user)} onSignIn={() => setSignInOpen(true)} onHome={() => navigate("home")} />
+          hasPermission(user, "viewOwnActivity") ? <DashboardPage key={user.role} user={user} categories={categoryOptions} locations={locationOptions} onNotify={notify} onRefresh={refreshListings} onReport={openReport} /> : <ForbiddenPage role={user.role} onHome={() => navigate("home")} />
         ) : page === "admin" ? (
-          hasPermission(user, "viewAdminOverview") ? <AdminPage onNotify={notify} onRefresh={refreshListings} onSessionRefresh={refreshSession} /> : <ForbiddenPage signedIn={Boolean(user)} onSignIn={() => setSignInOpen(true)} onHome={() => navigate("home")} />
+          hasPermission(user, "viewAdminOverview") ? <AdminPage onNotify={notify} onRefresh={refreshListings} /> : <ForbiddenPage role={user.role} onHome={() => navigate("home")} />
         ) : selectedListing ? (
           <DetailView
             listing={selectedListing}
-            user={user}
-            claimPrompt={claimPromptId === selectedListing.id}
-            onClaimPromptHandled={() => setClaimPromptId(null)}
-            onRequireSignIn={() => { setPendingClaimId(selectedListing.id); setSignInOpen(true); }}
             onBack={() => navigate("browse")}
             onNotify={notify}
           />
@@ -341,7 +299,6 @@ function App() {
       <Footer onAbout={() => navigate("about")} onHome={() => navigate("home")} />
 
       {reportOpen && <ReportModal type={reportType} user={user} categories={categoryOptions} locations={locationOptions} onType={setReportType} onClose={() => setReportOpen(false)} onSubmit={submitReport} />}
-      {signInOpen && <SignInModal onClose={() => { setSignInOpen(false); setPendingReport(null); setPendingClaimId(null); }} onSignIn={signIn} />}
       {toast && <div className="toast" role="status"><Check size={17} />{toast}</div>}
     </div>
   );
@@ -384,7 +341,7 @@ function HomePage({ listings, onBrowse, onReport, onSelect, onAbout }: {
       <section className="how-strip container" aria-label="How it works">
         <div className="how-intro"><span className="section-kicker">EASY AS ONE, TWO, THREE</span><strong>From lost to found,<br />without the fuss.</strong></div>
         <div className="how-step"><span className="step-number">01</span><div><strong>Browse or report</strong><p>Search recent posts, or tell us what went missing.</p></div></div>
-        <div className="how-step"><span className="step-number">02</span><div><strong>Check the details</strong><p>Look for a match and keep unique details private.</p></div></div>
+        <div className="how-step"><span className="step-number">02</span><div><strong>Check the details</strong><p>Keep one identifying detail out of the public listing.</p></div></div>
         <div className="how-step"><span className="step-number">03</span><div><strong>Meet safely</strong><p>Agree on a public campus spot to return it.</p></div></div>
       </section>
 
@@ -402,7 +359,7 @@ function HomePage({ listings, onBrowse, onReport, onSelect, onAbout }: {
 
       <section className="home-bottom container">
         <div className="bottom-card bottom-browse"><div className="bottom-icon"><Search size={19} /></div><div><h3>Looking for a match?</h3><p>Search by what it is, where you last saw it, or when it went missing.</p><button className="text-button" onClick={() => onBrowse("Lost")}>Browse lost items <ArrowRight size={15} /></button></div></div>
-        <div className="bottom-card bottom-safe"><div className="bottom-icon"><ShieldCheck size={19} /></div><div><h3>A safer way to reconnect</h3><p>Keep personal details private and share only what helps confirm it’s yours.</p><button className="text-button" onClick={onAbout}>Read our safety tips <ArrowRight size={15} /></button></div></div>
+        <div className="bottom-card bottom-safe"><div className="bottom-icon"><ShieldCheck size={19} /></div><div><h3>A safer way to reconnect</h3><p>Skip sensitive details. Anyone can switch demo roles and view claim notes.</p><button className="text-button" onClick={onAbout}>Read our safety tips <ArrowRight size={15} /></button></div></div>
       </section>
     </div>
   );
@@ -477,12 +434,8 @@ function BrowsePage(props: {
   );
 }
 
-function DetailView({ listing, user, claimPrompt, onClaimPromptHandled, onRequireSignIn, onBack, onNotify }: {
+function DetailView({ listing, onBack, onNotify }: {
   listing: Listing;
-  user: DemoUser | null;
-  claimPrompt: boolean;
-  onClaimPromptHandled: () => void;
-  onRequireSignIn: () => void;
   onBack: () => void;
   onNotify: (message: string) => void;
 }) {
@@ -490,17 +443,7 @@ function DetailView({ listing, user, claimPrompt, onClaimPromptHandled, onRequir
   const [claimSent, setClaimSent] = useState(false);
   const [claimError, setClaimError] = useState("");
   const [claimLoading, setClaimLoading] = useState(false);
-  useEffect(() => {
-    if (claimPrompt) {
-      setClaimOpen(true);
-      onClaimPromptHandled();
-    }
-  }, [claimPrompt, onClaimPromptHandled]);
   function startClaim() {
-    if (!user) {
-      onRequireSignIn();
-      return;
-    }
     setClaimOpen((open) => !open);
   }
   async function submitClaim(event: FormEvent<HTMLFormElement>) {
@@ -511,7 +454,7 @@ function DetailView({ listing, user, claimPrompt, onClaimPromptHandled, onRequir
     try {
       await apiPost(`/api/listings/${listing.id}/claims`, { distinguishingDetail: String(data.get("claimDetail")).trim() });
       setClaimSent(true);
-      onNotify("Your private demo claim was submitted to the poster.");
+      onNotify("Demo claim added to temporary activity.");
     } catch (error) {
       setClaimError(error instanceof Error ? error.message : "Claim couldn't be submitted.");
     } finally {
@@ -529,9 +472,9 @@ function DetailView({ listing, user, claimPrompt, onClaimPromptHandled, onRequir
           <span className="category-chip">{listing.category}</span>
           <div className="detail-info"><div><span className="info-icon"><MapPin size={17} /></span><div><span className="info-label">Approximate location</span><strong>{listing.location}</strong></div></div><div><span className="info-icon"><Clock3 size={17} /></span><div><span className="info-label">Date {listing.type === "Lost" ? "last seen" : "found"}</span><strong>{formatDate(listing.date)}</strong></div></div></div>
           <div className="detail-description"><h2>About this item</h2><p>{listing.description}</p></div>
-          <div className="privacy-note"><ShieldCheck size={18} /><p><strong>Your privacy comes first.</strong> Personal contact details aren't shown. Verify ownership by sharing a distinguishing detail that isn't in this listing.</p></div>
-          {!claimSent ? <button className="button button-primary button-large claim-button" onClick={startClaim}>{listing.type === "Lost" ? "This might be mine" : "I can help return this"} <ArrowRight size={17} /></button> : <div className="claim-success"><span><Check size={17} /></span><div><strong>Thanks for looking out.</strong><p>Your demo claim is visible only to you, the poster, and demo admins. The private message is held in temporary server memory.</p></div></div>}
-          {claimOpen && !claimSent && <form className="claim-form" onSubmit={submitClaim}><label htmlFor="claim-detail">Share one detail that helps confirm it’s yours <span>(keep it private)</span></label><textarea id="claim-detail" name="claimDetail" rows={3} minLength={5} maxLength={500} required placeholder="For example, a small mark or a detail not shown in the post." /><p>Don't include passwords, student ID numbers, or financial information.</p>{claimError && <p className="form-error" role="alert">{claimError}</p>}<button className="button button-primary" type="submit" disabled={claimLoading}>{claimLoading ? "Submitting…" : "Submit private demo claim"} <ArrowRight size={15} /></button><span className="demo-form-note">Demo only — nothing is sent outside this temporary server process.</span></form>}
+          <div className="privacy-note"><ShieldCheck size={18} /><p><strong>Demo privacy note.</strong> Personal contact details aren't shown in public listings, but anyone can switch demo roles. Don't include sensitive or personal information in a claim.</p></div>
+          {!claimSent ? <button className="button button-primary button-large claim-button" onClick={startClaim}>{listing.type === "Lost" ? "This might be mine" : "I can help return this"} <ArrowRight size={17} /></button> : <div className="claim-success"><span><Check size={17} /></span><div><strong>Thanks for looking out.</strong><p>Your claim was added to temporary demo data. Demo roles can be switched freely, so claim details are not confidential.</p></div></div>}
+          {claimOpen && !claimSent && <form className="claim-form" onSubmit={submitClaim}><label htmlFor="claim-detail">Share one distinguishing detail <span>(demo-visible, not confidential)</span></label><textarea id="claim-detail" name="claimDetail" rows={3} minLength={5} maxLength={500} required placeholder="For example, a small mark or a detail not shown in the public post." /><p>Don't include passwords, student ID numbers, contact details, or financial information.</p>{claimError && <p className="form-error" role="alert">{claimError}</p>}<button className="button button-primary" type="submit" disabled={claimLoading}>{claimLoading ? "Submitting…" : "Submit demo claim"} <ArrowRight size={15} /></button><span className="demo-form-note">Stored only in temporary server memory.</span></form>}
           <div className="detail-footnote"><Eye size={14} /> Listings are community-submitted and haven't been independently verified.</div>
         </div>
       </div>
@@ -600,7 +543,7 @@ function ReportModal({ type, user, categories: categoryChoices, locations: locat
       <section className="report-modal" role="dialog" aria-modal="true" aria-labelledby="report-title">
         <button className="modal-close" onClick={onClose} aria-label="Close report form"><X size={19} /></button>
         {submitted ? <div className="report-success"><span className="success-icon"><Check size={25} /></span><span className="section-kicker">ALL SET</span><h2 id="report-title">Thanks for helping out.</h2><p>Your demo post is available in this temporary server process only. It isn't durable or shared across server instances.</p><button className="button button-primary" onClick={onClose}>View your demo post <ArrowRight size={16} /></button></div> : <>
-          <div className="modal-heading"><span className="section-kicker">HELP A CAMPUS THING FIND ITS WAY</span><h2 id="report-title">Let’s put the word out.</h2><p>A few details help someone recognize it. Keep private details private.</p></div>
+          <div className="modal-heading"><span className="section-kicker">HELP A CAMPUS THING FIND ITS WAY</span><h2 id="report-title">Let’s put the word out.</h2><p>A few details help someone recognize it. Don’t include personal or sensitive information.</p></div>
           <form className="report-form" onSubmit={handleSubmit}>
             <fieldset className="type-selector"><legend>What are you reporting?</legend><button type="button" aria-pressed={type === "Lost"} className={type === "Lost" ? "type-option chosen" : "type-option"} onClick={() => onType("Lost")}><span className="option-emoji">🔍</span><span><strong>I lost something</strong><small>Help me find it</small></span>{type === "Lost" && <Check size={16} />}</button><button type="button" aria-pressed={type === "Found"} className={type === "Found" ? "type-option chosen" : "type-option"} onClick={() => onType("Found")}><span className="option-emoji">🙌</span><span><strong>I found something</strong><small>Help me return it</small></span>{type === "Found" && <Check size={16} />}</button></fieldset>
             <label htmlFor="item-name">What is it called? <span className="required">*</span><input id="item-name" name="itemName" required maxLength={70} placeholder="e.g. Navy blue backpack" /></label>
@@ -622,101 +565,32 @@ function AboutPage({ onBrowse, onReport }: { onBrowse: () => void; onReport: (ty
   return (
     <section className="about-page container">
       <div className="about-hero"><span className="section-kicker">GOOD THINGS COME AROUND</span><h1>A small campus kindness<br /><span>can mean a lot.</span></h1><p>Lost &amp; Found is a demo community board for helping belongings make their way back to the people who miss them.</p><button className="button button-primary button-large" onClick={onBrowse}>Explore the board <ArrowRight size={17} /></button><div className="about-doodle">🤝</div></div>
-      <div className="about-columns"><div className="about-main"><span className="section-kicker">A FEW THINGS TO KNOW</span><h2>Make a safe, thoughtful return.</h2><div className="safety-list"><article><span className="safety-icon"><Eye size={18} /></span><div><h3>Keep one detail to yourself</h3><p>If you've lost an item, don't share every identifying detail in your post. Ask anyone claiming it to describe a unique mark or feature privately.</p></div></article><article><span className="safety-icon"><MapPin size={18} /></span><div><h3>Choose a public campus spot</h3><p>Arrange handoffs somewhere familiar and busy. Let a friend know if you're meeting someone you don't know.</p></div></article><article><span className="safety-icon"><ShieldCheck size={18} /></span><div><h3>Valuables deserve extra care</h3><p>For valuable items, IDs, or anything sensitive, hand it to campus security or the appropriate university office rather than arranging a private exchange.</p></div></article><article><span className="safety-icon"><Heart size={18} /></span><div><h3>Be kind, and don't overshare</h3><p>Never post passwords, student ID numbers, financial information, home addresses, or your personal phone number.</p></div></article></div></div>
-        <aside className="about-aside"><div className="faq-card"><span className="section-kicker">GOOD TO KNOW</span><h3>Is a listing verified?</h3><p>No. Posts are community-submitted and aren't independently verified. Confirm ownership using details not visible in the post.</p><hr /><h3>Can I contact the poster?</h3><p>The demo includes a private claim flow when demo sign-in is enabled. No personal contact details are published; a real campus sign-in service is not configured on this deployment.</p><hr /><h3>Will my report stay here?</h3><p>No. Demo records are stored in temporary server memory, are not shared reliably across serverless instances, and may disappear. A persistent database is needed for production.</p></div><div className="faq-card faq-cta"><Coffee size={22} /><h3>See something out there?</h3><p>Every found item is a chance to make someone's day.</p><button className="text-button" onClick={() => onReport("Found")}>Share a found item <ArrowRight size={15} /></button></div></aside></div>
+      <div className="about-columns"><div className="about-main"><span className="section-kicker">A FEW THINGS TO KNOW</span><h2>Make a safe, thoughtful return.</h2><div className="safety-list"><article><span className="safety-icon"><Eye size={18} /></span><div><h3>Keep one detail out of your post</h3><p>Don't include every identifying detail in a public listing. This demo's claim details aren't confidential because anyone can switch demo roles.</p></div></article><article><span className="safety-icon"><MapPin size={18} /></span><div><h3>Choose a public campus spot</h3><p>Arrange handoffs somewhere familiar and busy. Let a friend know if you're meeting someone you don't know.</p></div></article><article><span className="safety-icon"><ShieldCheck size={18} /></span><div><h3>Valuables deserve extra care</h3><p>For valuable items, IDs, or anything sensitive, hand it to campus security or the appropriate university office rather than arranging a private exchange.</p></div></article><article><span className="safety-icon"><Heart size={18} /></span><div><h3>Be kind, and don't overshare</h3><p>Never post passwords, student ID numbers, financial information, home addresses, or your personal phone number.</p></div></article></div></div>
+        <aside className="about-aside"><div className="faq-card"><span className="section-kicker">GOOD TO KNOW</span><h3>Is a listing verified?</h3><p>No. Posts are community-submitted and aren't independently verified. Confirm ownership using details not visible in the post.</p><hr /><h3>Can I contact the poster?</h3><p>The demo claim and message flow works without signing in. Anyone can switch demo roles, so claim details are not confidential. No personal contact details are published.</p><hr /><h3>Will my report stay here?</h3><p>No. Demo records are stored in temporary server memory, are not shared reliably across serverless instances, and may disappear. A persistent database is needed for durable shared records.</p></div><div className="faq-card faq-cta"><Coffee size={22} /><h3>See something out there?</h3><p>Every found item is a chance to make someone's day.</p><button className="text-button" onClick={() => onReport("Found")}>Share a found item <ArrowRight size={15} /></button></div></aside></div>
     </section>
   );
 }
 
-function AccountMenu({ user, onDashboard, onSignOut }: { user: DemoUser; onDashboard: () => void; onSignOut: () => void }) {
+function DemoRoleSwitcher({ role, onChange }: { role: CampusRole; onChange: (role: CampusRole) => void }) {
   return (
-    <details className="account-menu">
-      <summary aria-label={`Account menu, ${user.role}`}>
-        <UserRound size={15} />
-        <span>{user.role}</span>
-        <ChevronDown size={14} />
-      </summary>
-      <div className="account-popover">
-        <span className="account-name">{user.displayName}</span>
-        <span className="role-pill">{user.role} · demo</span>
-        <button onClick={onDashboard}><BookOpenCheck size={15} /> My dashboard</button>
-        <button onClick={onSignOut}><LogOut size={15} /> Sign out</button>
-      </div>
-    </details>
+    <label className="demo-role-switcher">
+      <span>Demo role · not verified</span>
+      <select aria-label="Demo role" value={role} onChange={(event) => onChange(event.target.value as CampusRole)}>
+        {campusRoles.map((option) => <option key={option} value={option}>{option}</option>)}
+      </select>
+    </label>
   );
 }
 
-function SignInModal({ onClose, onSignIn }: { onClose: () => void; onSignIn: (accountId: string) => Promise<void> }) {
-  const [busyAccount, setBusyAccount] = useState("");
-  const [accounts, setAccounts] = useState<DemoUser[]>([]);
-  const [loadingAccounts, setLoadingAccounts] = useState(true);
-  const [accountError, setAccountError] = useState("");
-  const [signInUnavailable, setSignInUnavailable] = useState(false);
-  useEffect(() => {
-    apiRequest<{ accounts: DemoUser[]; enabled?: boolean }>("/api/auth/demo-accounts")
-      .then((result) => {
-        setAccounts(result.accounts);
-        setSignInUnavailable(result.enabled === false);
-      })
-      .catch((error: unknown) => {
-        setAccountError(error instanceof Error ? error.message : "Demo accounts are unavailable.");
-      })
-      .finally(() => setLoadingAccounts(false));
-  }, []);
-  useEffect(() => {
-    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    document.querySelector<HTMLElement>(".signin-modal button")?.focus();
-    function handleKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape") onClose();
-      if (event.key === "Tab") {
-        const focusable = Array.from(document.querySelectorAll<HTMLElement>(".signin-modal button:not([disabled])"));
-        if (event.shiftKey && document.activeElement === focusable[0]) {
-          event.preventDefault();
-          focusable[focusable.length - 1]?.focus();
-        } else if (!event.shiftKey && document.activeElement === focusable[focusable.length - 1]) {
-          event.preventDefault();
-          focusable[0]?.focus();
-        }
-      }
-    }
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("keydown", handleKeyDown);
-      previousFocus?.focus();
-    };
-  }, []);
-  async function chooseAccount(accountId: string) {
-    setBusyAccount(accountId);
-    await onSignIn(accountId);
-    setBusyAccount("");
-  }
-  return (
-    <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-      <section className="report-modal signin-modal" role="dialog" aria-modal="true" aria-labelledby="signin-title">
-        <button className="modal-close" onClick={onClose} aria-label="Close sign in"><X size={19} /></button>
-        <div className="modal-heading"><span className="section-kicker">{signInUnavailable ? "SIGN-IN NOT CONFIGURED" : "DEMO ACCOUNT ACCESS"}</span><h2 id="signin-title">{signInUnavailable ? "Campus sign-in isn’t available yet." : "Choose a demo account."}</h2><p>{signInUnavailable ? "Demo sign-in is disabled on this deployment. A campus-approved identity provider and trusted role provisioning must be configured before users can sign in." : "Each account has one server-assigned demo role. Account selection is only a prototype convenience and does not verify campus membership."}</p></div>
-        <div className="demo-account-list">
-          {loadingAccounts && <p className="loading-state" role="status">Loading demo accounts…</p>}
-          {accountError && <p className="form-error" role="alert">{accountError}</p>}
-          {accounts.map((account) => <button key={account.id} className="demo-account" disabled={Boolean(busyAccount)} onClick={() => void chooseAccount(account.id)}>
-            <span className="demo-account-icon"><UserRound size={17} /></span><span className="demo-account-copy"><strong>{account.displayName}</strong><small>{account.role === "Teacher" ? "Student features + class reports" : account.role === "Staff" ? "Assigned lost-property desk items" : account.role === "Admin" ? "Moderation and role management" : "Personal reports and claims"}</small></span><span className="role-pill">{account.role}</span>{busyAccount === account.id ? <span className="account-loading">…</span> : <ArrowRight size={16} />}
-          </button>)}
-        </div>
-        {!signInUnavailable && <div className="form-privacy"><ShieldCheck size={16} /><span>Sign-in is enforced by a server-issued, HTTP-only demo session cookie. Demo data and roles are temporary and not suitable for production authorization.</span></div>}
-      </section>
-    </div>
-  );
-}
-
-function ForbiddenPage({ signedIn, onSignIn, onHome }: { signedIn: boolean; onSignIn: () => void; onHome: () => void }) {
+function ForbiddenPage({ role, onHome }: { role: CampusRole; onHome: () => void }) {
   return (
     <section className="forbidden-page container">
       <div className="forbidden-icon"><ShieldCheck size={25} /></div>
       <span className="section-kicker">ACCESS RESTRICTED</span>
       <h1>You don’t have permission to view this page.</h1>
-      <p>{signedIn ? "This account doesn't have the role needed for this page." : "Sign in with an account that has permission to continue."}</p>
-      <div className="forbidden-actions"><button className="button button-outline" onClick={onHome}>Back to the board</button><button className="button button-primary" onClick={onSignIn}>{signedIn ? "Choose another demo account" : "Sign in"}</button></div>
-      <p className="demo-form-note">Changing the URL doesn't grant access. Protected data is checked by the server.</p>
+      <p>The selected demo role, <strong>{role}</strong>, does not have permission for this workspace. Use the Demo role selector in the header to try another role.</p>
+      <div className="forbidden-actions"><button className="button button-outline" onClick={onHome}>Back to the board</button></div>
+      <p className="demo-form-note">Demo role checks are for exploring the workflows, not for verifying identity or authority.</p>
     </section>
   );
 }
@@ -839,14 +713,14 @@ function DashboardPage({ user, categories: categoryChoices, locations: locationC
     try {
       await apiPost(`/api/claims/${claimId}/messages`, { message: String(data.get("message")).trim() });
       await loadActivity();
-      onNotify("Your private demo message was sent.");
+      onNotify("Demo message added to temporary activity.");
     } catch (requestError) {
-      onNotify(requestError instanceof Error ? requestError.message : "The private message could not be sent.");
+      onNotify(requestError instanceof Error ? requestError.message : "The demo message could not be sent.");
     }
   }
   return (
     <section className="dashboard-page container">
-      <div className="dashboard-heading"><div><span className="section-kicker">YOUR CAMPUS SPACE <span className="demo-tag">DEMO</span></span><h1>Hi, {user.displayName.replace("Demo ", "")}.</h1><p>Your signed-in role is <strong>{user.role}</strong>{user.department ? ` · ${user.department}` : ""}. Role changes are managed server-side.</p></div><div className="dashboard-heading-actions"><span className="role-pill role-pill-large">{user.role}</span><button className="button button-primary" onClick={() => onReport("Lost")}>New report <ArrowRight size={15} /></button></div></div>
+      <div className="dashboard-heading"><div><span className="section-kicker">YOUR CAMPUS SPACE <span className="demo-tag">DEMO</span></span><h1>Hi, {user.displayName.replace("Demo ", "")}.</h1><p>Your selected demo role is <strong>{user.role}</strong>{user.department ? ` · ${user.department}` : ""}. It is not a verified identity.</p></div><div className="dashboard-heading-actions"><span className="role-pill role-pill-large">{user.role}</span><button className="button button-primary" onClick={() => onReport("Lost")}>New report <ArrowRight size={15} /></button></div></div>
       {loading ? <div className="loading-state" role="status">Loading your personal activity…</div> : error ? <div className="inline-error" role="alert"><AlertTriangle size={17} />{error}</div> : <>
         <div className="dashboard-stats"><div><span>My reports</span><strong>{activity?.reports.length ?? 0}</strong></div><div><span>My claims</span><strong>{activity?.claims.filter((claim) => claim.mine).length ?? 0}</strong></div><div><span>Awaiting review</span><strong>{activity?.reports.filter((report) => report.hidden).length ?? 0}</strong></div></div>
         <section className="dashboard-panel"><div className="panel-heading"><div><span className="section-kicker">PERSONAL ACTIVITY</span><h2>My reports</h2></div><button className="text-button" onClick={() => onReport("Found")}>Report a found item <ArrowRight size={14} /></button></div>
@@ -857,8 +731,8 @@ function DashboardPage({ user, categories: categoryChoices, locations: locationC
           {assignedItems.length ? <div className="manage-list">{assignedItems.map((item) => <article className="manage-row staff-row" key={item.id}><span className={`manage-emoji ${item.color}`}>{item.emoji}</span><div className="manage-copy"><strong>{item.name}</strong><span>{item.location} · {formatDate(item.date)}</span><small>Current status: {item.status}</small></div><label className="visually-hidden" htmlFor={`custody-${item.id}`}>Update {item.name} custody status</label><select id={`custody-${item.id}`} disabled={workingId === item.id} value={item.status} onChange={(event) => void updateCustodyStatus(item.id, event.target.value)}>{Array.from(new Set([item.status, "Received", "Stored", "Returned", "Transferred"])).map((status) => <option key={status}>{status}</option>)}</select></article>)}</div> : <p className="dashboard-empty">No items are currently assigned to this office.</p>}
           <p className="demo-form-note">Staff actions are restricted to this demo office’s assigned items and recorded in the temporary audit log.</p>
         </section>}
-        <section className="dashboard-panel"><div className="panel-heading"><div><span className="section-kicker">PRIVATE TO YOU AND THE POSTER</span><h2>My claims &amp; responses</h2></div><ShieldCheck size={20} /></div>
-          {activity?.claims.length ? <div className="claim-list">{activity.claims.map((claim) => <article className="claim-row" key={claim.id}><div className="claim-content"><strong>{claim.mine ? `Your claim · ${claim.listingName || "item"}` : `Claim on your report · ${claim.listingName || "item"}`}</strong><span>{claim.status} · {new Date(claim.createdAt).toLocaleDateString()}</span><div className="private-messages">{claim.messages.map((message) => <p key={message.id}><b>{message.senderId === claim.claimantId ? "Claimant" : "Poster"}:</b> {message.body}</p>)}</div><form className="reply-form" onSubmit={(event) => void sendClaimMessage(claim.id, event)}><label className="visually-hidden" htmlFor={`reply-${claim.id}`}>Reply privately to this claim</label><input id={`reply-${claim.id}`} name="message" maxLength={1000} minLength={2} placeholder="Reply privately to this claim…" required /><button className="button button-outline" type="submit">Reply</button></form></div><span className="demo-tag">PRIVATE DEMO</span></article>)}</div> : <p className="dashboard-empty">No claims or responses yet.</p>}
+        <section className="dashboard-panel"><div className="panel-heading"><div><span className="section-kicker">DEMO CLAIMS &amp; RESPONSES</span><h2>Claims &amp; responses</h2></div><ShieldCheck size={20} /></div>
+          {activity?.claims.length ? <div className="claim-list">{activity.claims.map((claim) => <article className="claim-row" key={claim.id}><div className="claim-content"><strong>{claim.mine ? `Your claim · ${claim.listingName || "item"}` : `Claim on your report · ${claim.listingName || "item"}`}</strong><span>{claim.status} · {new Date(claim.createdAt).toLocaleDateString()}</span><div className="demo-messages">{claim.messages.map((message) => <p key={message.id}><b>{message.senderId === claim.claimantId ? "Claimant" : "Poster"}:</b> {message.body}</p>)}</div><form className="reply-form" onSubmit={(event) => void sendClaimMessage(claim.id, event)}><label className="visually-hidden" htmlFor={`reply-${claim.id}`}>Reply to this demo claim</label><input id={`reply-${claim.id}`} name="message" maxLength={1000} minLength={2} placeholder="Reply to this demo claim…" required /><button className="button button-outline" type="submit">Reply</button></form></div><span className="demo-tag">ROLE-SWITCHABLE DEMO</span></article>)}</div> : <p className="dashboard-empty">No claims or responses yet.</p>}
         </section>
       </>}
     </section>
@@ -904,10 +778,9 @@ function AdminListingRow({ item, categories: categoryChoices, locations: locatio
   </>;
 }
 
-function AdminPage({ onNotify, onRefresh, onSessionRefresh }: {
+function AdminPage({ onNotify, onRefresh }: {
   onNotify: (message: string) => void;
   onRefresh: () => Promise<void>;
-  onSessionRefresh: () => Promise<DemoUser | null>;
 }) {
   const [overview, setOverview] = useState<AdminOverview | null>(null);
   const [loading, setLoading] = useState(true);
@@ -956,16 +829,16 @@ function AdminPage({ onNotify, onRefresh, onSessionRefresh }: {
   if (error || !overview) return <section className="container dashboard-page"><div className="inline-error" role="alert"><AlertTriangle size={17} />{error || "Admin workspace unavailable."}</div></section>;
   return (
     <section className="admin-page container">
-      <div className="dashboard-heading"><div><span className="section-kicker">RESTRICTED WORKSPACE <span className="demo-tag">ADMIN DEMO</span></span><h1>Administration.</h1><p>User, listing, claim, and settings actions are authorized by server-side role checks.</p></div><span className="role-pill role-pill-large">Admin</span></div>
+      <div className="dashboard-heading"><div><span className="section-kicker">RESTRICTED WORKSPACE <span className="demo-tag">ADMIN DEMO</span></span><h1>Administration.</h1><p>Actions are filtered by the selected demo role. This is not real authorization.</p></div><span className="role-pill role-pill-large">Admin</span></div>
       <div className="dashboard-stats"><div><span>Demo users</span><strong>{overview.users.length}</strong></div><div><span>Listings</span><strong>{overview.listings.length}</strong></div><div><span>Claims</span><strong>{overview.claims.length}</strong></div><div><span>Audit entries</span><strong>{overview.audit.length}</strong></div></div>
-      <section className="dashboard-panel"><div className="panel-heading"><div><span className="section-kicker">ROLE PROVISIONING · DEMO ONLY</span><h2>Manage demo accounts</h2></div><Users size={20} /></div><p className="panel-explainer">Production roles must come from a trusted identity provider or server-managed admin process—not from account self-selection.</p>
-        <div className="manage-list">{overview.users.map((account) => <article className="manage-row admin-user-row" key={account.id}><span className="manage-emoji mint"><UserRound size={19} /></span><div className="manage-copy"><strong>{account.displayName}</strong><span>{account.id}{account.department ? ` · ${account.department}` : ""}</span></div><label className="visually-hidden" htmlFor={`role-${account.id}`}>Set role for {account.displayName}</label><select id={`role-${account.id}`} value={account.role} disabled={working === account.id} onChange={(event) => void adminAction(account.id, () => apiPost(`/api/admin/users/${account.id}`, { role: event.target.value }, "PATCH")).then(() => onSessionRefresh()).catch((error: unknown) => onNotify(error instanceof Error ? error.message : "The session role could not be refreshed."))}>{(["Student", "Teacher", "Staff", "Admin"] as CampusRole[]).map((role) => <option key={role}>{role}</option>)}</select></article>)}</div>
+      <section className="dashboard-panel"><div className="panel-heading"><div><span className="section-kicker">ROLE ASSIGNMENTS · DEMO ONLY</span><h2>Manage demo accounts</h2></div><Users size={20} /></div><p className="panel-explainer">The role switcher is available to everyone, so demo assignments are illustrative and do not restrict access.</p>
+        <div className="manage-list">{overview.users.map((account) => <article className="manage-row admin-user-row" key={account.id}><span className="manage-emoji mint"><UserRound size={19} /></span><div className="manage-copy"><strong>{account.displayName}</strong><span>{account.id}{account.department ? ` · ${account.department}` : ""}</span></div><label className="visually-hidden" htmlFor={`role-${account.id}`}>Set role for {account.displayName}</label><select id={`role-${account.id}`} value={account.role} disabled={working === account.id} onChange={(event) => void adminAction(account.id, () => apiPost(`/api/admin/users/${account.id}`, { role: event.target.value }, "PATCH"))}>{campusRoles.map((role) => <option key={role}>{role}</option>)}</select></article>)}</div>
       </section>
       <section className="dashboard-panel"><div className="panel-heading"><div><span className="section-kicker">COMMUNITY BOARD</span><h2>Review listings</h2></div><EyeOff size={20} /></div>
         <div className="manage-list">{overview.listings.map((item) => <AdminListingRow key={item.id} item={item} categories={overview.categories} locations={overview.locations} working={working === `listing-${item.id}` || working === `delete-${item.id}`} onSave={(id, body) => void adminAction(`listing-${id}`, () => apiPost(`/api/admin/listings/${id}`, body, "PATCH"))} onToggle={() => void adminAction(`listing-${item.id}`, () => apiPost(`/api/admin/listings/${item.id}`, { action: item.hidden ? "restore" : "hide" }, "PATCH"))} onRemove={() => void adminAction(`delete-${item.id}`, () => apiPost(`/api/listings/${item.id}`, undefined, "DELETE"))} />)}</div>
       </section>
       <section className="dashboard-panel"><div className="panel-heading"><div><span className="section-kicker">CLAIM REVIEW</span><h2>Ownership claims</h2></div><ShieldCheck size={20} /></div>
-        {overview.claims.length ? <div className="claim-list">{overview.claims.map((claim) => <article className="claim-row admin-claim-row" key={claim.id}><div><strong>{claim.listingName || "Listing"} · {claim.status}</strong><span>Claimant demo account: {claim.claimantId}</span><p>{claim.distinguishingDetail}</p><div className="private-messages">{claim.messages.map((message) => <p key={message.id}><b>{message.senderId === claim.claimantId ? "Claimant" : "Poster"}:</b> {message.body}</p>)}</div></div><label className="visually-hidden" htmlFor={`claim-${claim.id}`}>Set claim status</label><select id={`claim-${claim.id}`} value={claim.status} disabled={working === `claim-${claim.id}`} onChange={(event) => void adminAction(`claim-${claim.id}`, () => apiPost(`/api/admin/claims/${claim.id}`, { status: event.target.value }, "PATCH"))}>{["Open", "Accepted", "Declined"].map((status) => <option key={status}>{status}</option>)}</select></article>)}</div> : <p className="dashboard-empty">There are no demo claims to review.</p>}
+        {overview.claims.length ? <div className="claim-list">{overview.claims.map((claim) => <article className="claim-row admin-claim-row" key={claim.id}><div><strong>{claim.listingName || "Listing"} · {claim.status}</strong><span>Claimant demo account: {claim.claimantId}</span><p>{claim.distinguishingDetail}</p><div className="demo-messages">{claim.messages.map((message) => <p key={message.id}><b>{message.senderId === claim.claimantId ? "Claimant" : "Poster"}:</b> {message.body}</p>)}</div></div><label className="visually-hidden" htmlFor={`claim-${claim.id}`}>Set claim status</label><select id={`claim-${claim.id}`} value={claim.status} disabled={working === `claim-${claim.id}`} onChange={(event) => void adminAction(`claim-${claim.id}`, () => apiPost(`/api/admin/claims/${claim.id}`, { status: event.target.value }, "PATCH"))}>{["Open", "Accepted", "Declined"].map((status) => <option key={status}>{status}</option>)}</select></article>)}</div> : <p className="dashboard-empty">There are no demo claims to review.</p>}
       </section>
       <section className="dashboard-panel"><div className="panel-heading"><div><span className="section-kicker">PORTAL CONTROLS</span><h2>Categories, locations &amp; moderation</h2></div><Filter size={20} /></div>
         <form className="admin-config-form" onSubmit={(event) => void saveConfig(event)}><label>Categories <span>Separate with commas</span><textarea rows={2} value={categoriesText} onChange={(event) => setCategoriesText(event.target.value)} required /></label><label>Campus locations <span>Separate with commas</span><textarea rows={2} value={locationsText} onChange={(event) => setLocationsText(event.target.value)} required /></label><label className="checkbox-setting"><input type="checkbox" checked={requireApproval} onChange={(event) => setRequireApproval(event.target.checked)} /><span>Require admin review before new reports appear publicly</span></label><p className="demo-form-note">Settings apply to this temporary demo server process only.</p><button className="button button-primary" type="submit" disabled={working === "config"}>{working === "config" ? "Saving…" : "Save portal settings"} <ArrowRight size={15} /></button></form>

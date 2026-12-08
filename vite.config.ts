@@ -8,7 +8,7 @@ export default defineConfig({
     {
       name: "demo-rbac-api",
       configureServer(server) {
-        const handleApi = createApiHandler({ demoAuthEnabled: true });
+        const handleApi = createApiHandler();
         server.middlewares.use(async (req, res, next) => {
           if (!req.url?.startsWith("/api/")) {
             next();

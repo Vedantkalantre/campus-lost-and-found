@@ -1,4 +1,4 @@
-import type { CampusRole } from "../shared/permissions";
+import { campusRoles, type CampusRole } from "../shared/permissions";
 
 export type { CampusRole } from "../shared/permissions";
 export type ListingType = "Lost" | "Found";
@@ -45,14 +45,40 @@ export class ApiRequestError extends Error {
   }
 }
 
+const demoRoleStorageKey = "campus-lost-and-found-demo-role";
+let currentDemoRole: CampusRole = "Student";
+
+export function getDemoRole(): CampusRole {
+  if (typeof window === "undefined") return currentDemoRole;
+  try {
+    const savedRole = window.localStorage.getItem(demoRoleStorageKey);
+    if (campusRoles.includes(savedRole as CampusRole)) currentDemoRole = savedRole as CampusRole;
+  } catch (error) {
+    if (!(error instanceof DOMException && error.name === "SecurityError")) throw error;
+  }
+  return currentDemoRole;
+}
+
+export function saveDemoRole(role: CampusRole): boolean {
+  currentDemoRole = role;
+  if (typeof window === "undefined") return true;
+  try {
+    window.localStorage.setItem(demoRoleStorageKey, role);
+    return true;
+  } catch (error) {
+    if (error instanceof DOMException && ["QuotaExceededError", "SecurityError"].includes(error.name)) return false;
+    throw error;
+  }
+}
+
 export async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  headers.set("x-demo-role", getDemoRole());
+  if (init?.body && !headers.has("content-type")) headers.set("content-type", "application/json");
   const response = await fetch(path, {
     ...init,
     credentials: "same-origin",
-    headers: {
-      ...(init?.body ? { "content-type": "application/json" } : {}),
-      ...init?.headers,
-    },
+    headers,
   });
   const payload = await response.json().catch(() => ({})) as T & { error?: string };
   if (!response.ok) throw new ApiRequestError(payload.error || `Request failed (${response.status}).`, response.status);
