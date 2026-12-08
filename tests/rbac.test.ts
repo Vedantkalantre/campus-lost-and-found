@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import vercelApi from "../api/index.ts";
+import { campusRoles, hasPermission } from "../shared/permissions.ts";
 import { createApiHandler } from "../server/rbac.ts";
 
 const api = createApiHandler({ demoAuthEnabled: true, sessionSecret: "test-secret-with-at-least-thirty-two-characters" });
@@ -52,6 +53,18 @@ test("Vercel adapter routes nested API paths through the shared handler", async 
   assert.deepEqual(JSON.parse(response.body), { user: null, demoOnly: true });
 });
 
+test("the shared role matrix grants only the role-specific capabilities", () => {
+  assert.deepEqual(campusRoles, ["Student", "Teacher", "Staff", "Admin"]);
+  assert.equal(hasPermission({ role: "Student" }, "submitClaims"), true);
+  assert.equal(hasPermission({ role: "Student" }, "submitOnBehalf"), false);
+  assert.equal(hasPermission({ role: "Teacher" }, "submitOnBehalf"), true);
+  assert.equal(hasPermission({ role: "Teacher" }, "manageAssignedCustody"), false);
+  assert.equal(hasPermission({ role: "Staff" }, "manageAssignedCustody"), true);
+  assert.equal(hasPermission({ role: "Staff" }, "manageUsers"), false);
+  assert.equal(hasPermission({ role: "Admin" }, "viewAuditLog"), true);
+  assert.equal(hasPermission(null, "browseListings"), false);
+});
+
 test("demo sessions and server-side role checks enforce least privilege", async () => {
   const anonymousActivity = await call("/api/activity");
   assert.equal(anonymousActivity.status, 401);
@@ -67,6 +80,15 @@ test("demo sessions and server-side role checks enforce least privilege", async 
   assert.equal((await call("/api/staff/items/2/status", "POST", cookie, { status: "Transferred" })).status, 403);
   assert.equal((await call("/api/admin/users/demo-student", "PATCH", cookie, { role: "Admin" })).status, 403);
   assert.equal((await call("/api/listings", "POST", undefined, { name: "Anonymous", role: "Admin" })).status, 401);
+  assert.equal((await call("/api/listings", "POST", cookie, {
+    name: "Student department report",
+    category: "Study materials",
+    location: "Library",
+    date: "2026-01-01",
+    description: "A student attempts a report on behalf of their class.",
+    type: "Lost",
+    onBehalfOf: "Computer Science class",
+  })).status, 403);
 
   const created = await call("/api/listings", "POST", cookie, {
     name: "Demo test notebook",
@@ -78,11 +100,20 @@ test("demo sessions and server-side role checks enforce least privilege", async 
   });
   assert.equal(created.status, 201);
   const createdBody = await created.json() as { listing: { id: number } };
+  const publicListingsResponse = await call("/api/listings");
+  const publicListingsBody = await publicListingsResponse.json() as { listings: Array<Record<string, unknown>> };
+  const publicCreatedListing = publicListingsBody.listings.find((listing) => listing.id === createdBody.listing.id);
+  assert.ok(publicCreatedListing);
+  assert.equal("ownerId" in publicCreatedListing, false);
+  assert.equal("assignedOffice" in publicCreatedListing, false);
+  assert.equal("onBehalfOf" in publicCreatedListing, false);
   assert.equal((await call(`/api/listings/${createdBody.listing.id}`, "PATCH", cookie, { status: "Returned" })).status, 200);
   assert.equal((await call("/api/listings/2", "PATCH", cookie, { status: "Returned" })).status, 403);
 
   const claimResponse = await call("/api/listings/2/claims", "POST", cookie, { distinguishingDetail: "A small scratch on the inside of the case." });
   assert.equal(claimResponse.status, 201);
+  const duplicateClaim = await call("/api/listings/2/claims", "POST", cookie, { distinguishingDetail: "Another distinguishing feature on the case." });
+  assert.equal(duplicateClaim.status, 409);
   const claimBody = await claimResponse.json() as { claim: { id: number } };
 
   const teacherLogin = await call("/api/auth/demo", "POST", undefined, { accountId: "demo-teacher" });
@@ -106,7 +137,7 @@ test("demo sessions and server-side role checks enforce least privilege", async 
     description: "Student should not submit for a class.",
     type: "Lost",
     onBehalfOf: "Computer Science division",
-  })).status, 400);
+  })).status, 403);
 
   const staffLogin = await call("/api/auth/demo", "POST", undefined, { accountId: "demo-staff" });
   const staffCookie = staffLogin.headers.get("set-cookie")?.split(";")[0];
@@ -116,6 +147,7 @@ test("demo sessions and server-side role checks enforce least privilege", async 
   const assigned = await assignedResponse.json() as { items: Array<{ id: number }> };
   assert.deepEqual(assigned.items.map((item) => item.id).sort(), [2, 4]);
   assert.equal((await call("/api/staff/items/2/status", "POST", staffCookie, { status: "Transferred" })).status, 200);
+  assert.equal((await call("/api/listings/2", "PATCH", staffCookie, { status: "Returned" })).status, 403);
   assert.equal((await call(`/api/claims/${claimBody.claim.id}/messages`, "POST", staffCookie, { message: "I have the item at the student services desk." })).status, 201);
   assert.equal((await call(`/api/claims/${claimBody.claim.id}/messages`, "POST", cookie, { message: "I can meet at the student services desk." })).status, 201);
   const privateActivity = await call("/api/activity", "GET", cookie);
@@ -175,6 +207,8 @@ test("demo sessions and server-side role checks enforce least privilege", async 
     onBehalfOf: "Music class",
   });
   assert.equal(pendingReviewReport.status, 201);
+  const pendingReviewBody = await pendingReviewReport.json() as { listing: { hidden: boolean } };
+  assert.equal(pendingReviewBody.listing.hidden, true);
   const pendingOverview = await call("/api/admin/overview", "GET", adminCookie);
   const pendingOverviewBody = await pendingOverview.json() as { listings: Array<{ name: string; hidden: boolean }> };
   assert.equal(pendingOverviewBody.listings.find((item) => item.name === "Instrument found")?.hidden, true);
@@ -190,6 +224,9 @@ test("mutating requests require a same-origin header", async () => {
 
 test("demo account sign-in is disabled when the handler is configured for production", async () => {
   const productionApi = createApiHandler({ demoAuthEnabled: false, sessionSecret: "test-secret-with-at-least-thirty-two-characters" });
+  const accountsResponse = await productionApi(new Request(`${baseUrl}/api/auth/demo-accounts`));
+  assert.equal(accountsResponse.status, 200);
+  assert.deepEqual(await accountsResponse.json(), { accounts: [], enabled: false, demoOnly: true });
   const response = await productionApi(new Request(`${baseUrl}/api/auth/demo`, {
     method: "POST",
     headers: { "content-type": "application/json", origin: baseUrl },

@@ -22,27 +22,32 @@ Available scripts:
 - `npm run build` — TypeScript checks and production bundle
 - `npm run preview` — preview the static production build (API functions run on Vercel, not `vite preview`)
 
-## Roles in the demo
+## Roles and permission model
 
-- **Student:** public browsing, own reports and claims, and private claim replies.
-- **Teacher:** student features plus class/department reports. Assignment review is not configured.
-- **Staff:** student features plus custody updates for items assigned to the demo Student Services office. Those changes are audited.
-- **Admin:** demo account/role management, listing and claim moderation, categories/locations, moderation settings, and audit history.
+The shared permission matrix in `shared/permissions.ts` is used by both the interface and server API. It describes demo capabilities only:
 
-The browser only displays role-aware navigation. Protected data and mutations are checked by `/api/*`; an account cannot gain a role by editing browser state or request fields. Demo role selection is intentionally available for preview and must not be enabled as a production sign-in method.
+| Capability | Student | Teacher | Staff | Admin |
+| --- | --- | --- | --- | --- |
+| Browse listings, create reports, manage own reports, submit claims, view own activity | Yes | Yes | Yes | Yes |
+| Report on behalf of a class or department | No | Yes | No | No |
+| View office-assigned items and update custody | No | No | Assigned office only | Yes |
+| Manage users and roles | No | No | No | Yes |
+| Moderate listings and claims; manage portal settings; view audit history | No | No | No | Yes |
+
+The interface uses this matrix for navigation and role-specific controls; protected API actions repeat the permission check on the server and separately check record ownership or office assignment. Demo role changes affect server-managed in-memory records, not user-editable profile fields. This is still a prototype, not real authentication or production authorization.
 
 ## Deploy to Vercel
 
 1. Import the repository into Vercel and select the Vite preset.
 2. Use `npm run build` and `dist` as the output directory.
-3. Keep `DEMO_AUTH_ENABLED` unset or `false` for deployments. Demo sign-in is disabled in the Vercel function unless it is explicitly enabled **and** a 32+ character `DEMO_SESSION_SECRET` is configured.
+3. Keep `DEMO_AUTH_ENABLED` unset or `false` for production. The sign-in interface explains that campus authentication is not configured. Demo sign-in is enabled only when the variable is explicitly `true` **and** a 32+ character `DEMO_SESSION_SECRET` is configured; only use this for isolated previews.
 4. `vercel.json` provides the SPA fallback. API functions are in `api/`.
 
 `.env.example` documents the demo-only function settings. Never commit actual secrets.
 
 ## Production RBAC and integrations still required
 
-There is **no real authentication provider, campus identity verification, persistent database, durable audit store, or image storage** in this prototype. The Vercel API demo store is process-local and cannot safely coordinate accounts, role changes, sessions, claims, or audit history across serverless instances. Do not enable demo sign-in for a real deployment; the app's public listings are sample content, and protected writes remain unavailable until real authentication is integrated.
+There is **no real authentication provider, campus identity verification, persistent database, durable audit store, or image storage** in this prototype. The Vercel API demo store is process-local and cannot safely coordinate accounts, role changes, sessions, claims, or audit history across serverless instances. Public sample listings are available on the deployed preview, but protected writes and dashboards remain unavailable because demo sign-in is disabled. A successful demo mutation in a local or preview process is temporary and is not durable or guaranteed to be visible to another request or user.
 
 Before campus launch:
 

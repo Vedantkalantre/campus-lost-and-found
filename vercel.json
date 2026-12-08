@@ -1,7 +1,7 @@
 {
   "functions": {
     "api/**/*.ts": {
-      "includeFiles": "server/**/*.ts"
+      "includeFiles": "{server,shared}/**/*.ts"
     }
   },
   "rewrites": [

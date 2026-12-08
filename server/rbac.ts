@@ -1,7 +1,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { campusRoles, hasPermission, type CampusRole } from "../shared/permissions.ts";
 
-export const campusRoles = ["Student", "Teacher", "Staff", "Admin"] as const;
-export type CampusRole = (typeof campusRoles)[number];
 export type DemoUser = {
   id: string;
   displayName: string;
@@ -227,8 +226,10 @@ export function createApiHandler(options: { demoAuthEnabled: boolean; sessionSec
     }
 
     if (parts[0] === "auth" && parts[1] === "demo-accounts" && method === "GET") {
-      if (!options.demoAuthEnabled) return json({ error: "Demo sign-in is disabled." }, 503);
-      return json({ accounts: Array.from(state.users.values()).map(safeUser), demoOnly: true });
+      if (!options.demoAuthEnabled) {
+        return json({ accounts: [], enabled: false, demoOnly: true });
+      }
+      return json({ accounts: Array.from(state.users.values()).map(safeUser), enabled: true, demoOnly: true });
     }
 
     if (parts[0] === "auth" && parts[1] === "demo" && method === "POST") {
@@ -254,11 +255,13 @@ export function createApiHandler(options: { demoAuthEnabled: boolean; sessionSec
 
     if (parts[0] === "listings" && parts.length === 1 && method === "POST") {
       if (!user) return unauthorized();
+      if (!hasPermission(user, "createReports")) return forbidden();
       const body = await parseBody(request);
+      if (body?.onBehalfOf !== undefined && !hasPermission(user, "submitOnBehalf")) return forbidden();
       if (!body || !validString(body.name, 70) || !validString(body.description, 280) || String(body.description).trim().length < 10 ||
           !state.categories.includes(String(body.category)) || !state.locations.includes(String(body.location)) || !["Lost", "Found"].includes(String(body.type)) ||
           !validDate(body.date) ||
-          (body.onBehalfOf !== undefined && (user.role !== "Teacher" || !validString(body.onBehalfOf, 80)))) return invalidBody();
+          (body.onBehalfOf !== undefined && !validString(body.onBehalfOf, 80))) return invalidBody();
       const categoryEmoji: Record<string, string> = { Bags: "🎒", Electronics: "🎧", Keys: "🔑", "Personal items": "🧴", "Study materials": "📚", Clothing: "🧥", Other: "📦" };
       const listing: DemoListing = {
         id: ++state.sequence,
@@ -273,14 +276,15 @@ export function createApiHandler(options: { demoAuthEnabled: boolean; sessionSec
         status: body.type === "Lost" ? "Still looking" : "With finder",
         ownerId: user.id,
         hidden: state.moderationSettings.requireApproval,
-        ...(user.role === "Teacher" && validString(body.onBehalfOf, 80) ? { onBehalfOf: cleanText(body.onBehalfOf) } : {}),
+        ...(hasPermission(user, "submitOnBehalf") && validString(body.onBehalfOf, 80) ? { onBehalfOf: cleanText(body.onBehalfOf) } : {}),
       };
       state.listings.unshift(listing);
-      return json({ listing: publicListing(listing) }, 201);
+      return json({ listing: { ...publicListing(listing), hidden: listing.hidden || false } }, 201);
     }
 
     if (parts[0] === "activity" && parts.length === 1 && method === "GET") {
       if (!user) return unauthorized();
+      if (!hasPermission(user, "viewOwnActivity")) return forbidden();
       const reports = state.listings.filter((item) => item.ownerId === user.id).map((item) => ({ ...publicListing(item), hidden: item.hidden || false }));
       const claims = state.claims.filter((claim) => claim.claimantId === user.id || state.listings.some((item) => item.id === claim.listingId && item.ownerId === user.id))
         .map((claim) => ({ ...claim, mine: claim.claimantId === user.id, listingName: state.listings.find((item) => item.id === claim.listingId)?.name }));
@@ -289,11 +293,15 @@ export function createApiHandler(options: { demoAuthEnabled: boolean; sessionSec
 
     if (parts[0] === "listings" && parts[1] && parts[2] === "claims" && parts.length === 3 && method === "POST") {
       if (!user) return unauthorized();
+      if (!hasPermission(user, "submitClaims")) return forbidden();
       const listing = state.listings.find((item) => item.id === Number(parts[1]) && !item.hidden);
       if (!listing) return json({ error: "This listing is no longer available." }, 404);
       if (listing.ownerId === user.id) return json({ error: "You can't claim your own listing." }, 400);
       const body = await parseBody(request);
       if (!body || !validString(body.distinguishingDetail, 500) || String(body.distinguishingDetail).trim().length < 5) return invalidBody();
+      if (state.claims.some((claim) => claim.listingId === listing.id && claim.claimantId === user.id)) {
+        return json({ error: "You’ve already submitted a claim for this listing." }, 409);
+      }
       const createdAt = new Date().toISOString();
       const distinguishingDetail = cleanText(body.distinguishingDetail);
       const claim: DemoClaim = {
@@ -313,7 +321,7 @@ export function createApiHandler(options: { demoAuthEnabled: boolean; sessionSec
       if (!user) return unauthorized();
       const listing = state.listings.find((item) => item.id === Number(parts[1]));
       if (!listing) return json({ error: "Listing not found." }, 404);
-      if (listing.ownerId !== user.id && user.role !== "Admin") return forbidden();
+      if (listing.ownerId !== user.id && !hasPermission(user, "moderateClaims")) return forbidden();
       const claims = state.claims.filter((claim) => claim.listingId === listing.id)
         .map((claim) => ({ id: claim.id, distinguishingDetail: claim.distinguishingDetail, status: claim.status, createdAt: claim.createdAt }));
       return json({ claims });
@@ -336,10 +344,12 @@ export function createApiHandler(options: { demoAuthEnabled: boolean; sessionSec
       if (!user) return unauthorized();
       const listing = state.listings.find((item) => item.id === Number(parts[1]));
       if (!listing) return json({ error: "Listing not found." }, 404);
-      const canManage = listing.ownerId === user.id || user.role === "Admin";
+      const canManage = listing.ownerId === user.id
+        ? hasPermission(user, "manageOwnReports")
+        : hasPermission(user, "moderateListings");
       if (!canManage) return forbidden();
       if (method === "DELETE") {
-        if (user.role === "Admin") recordAudit(user, "removed_listing", "listing", String(listing.id));
+        if (hasPermission(user, "moderateListings")) recordAudit(user, "removed_listing", "listing", String(listing.id));
         state.listings = state.listings.filter((item) => item.id !== listing.id);
         state.claims = state.claims.filter((claim) => claim.listingId !== listing.id);
         return json({ deleted: true });
@@ -349,12 +359,12 @@ export function createApiHandler(options: { demoAuthEnabled: boolean; sessionSec
       if (Object.keys(body).length === 1 && typeof body.status === "string") {
         const allowedStatuses = listing.type === "Lost" ? ["Still looking", "Returned"] : ["With finder", "Returned"];
         if (!allowedStatuses.includes(body.status)) return invalidBody();
-        if (user.role === "Staff" && listing.type === "Found" && listing.assignedOffice === user.department) {
+        if (hasPermission(user, "manageAssignedCustody") && listing.type === "Found" && listing.assignedOffice === user.department) {
           return json({ error: "Use the assigned-office custody workflow for this item." }, 403);
         }
         const previousStatus = listing.status;
         listing.status = body.status as ItemStatus;
-        if (user.role === "Admin") {
+        if (hasPermission(user, "moderateListings")) {
           recordAudit(user, `status_${previousStatus.toLowerCase().replace(/ /g, "_")}_to_${listing.status.toLowerCase()}`, "item", String(listing.id));
         }
       } else {
@@ -365,14 +375,14 @@ export function createApiHandler(options: { demoAuthEnabled: boolean; sessionSec
         listing.category = body.category as string;
         listing.location = body.location as string;
         listing.date = body.date as string;
-        if (user.role === "Admin") recordAudit(user, "edited_listing", "listing", String(listing.id));
+        if (hasPermission(user, "moderateListings")) recordAudit(user, "edited_listing", "listing", String(listing.id));
       }
       return json({ listing: publicListing(listing) });
     }
 
     if (parts[0] === "staff" && parts[1] === "assigned" && parts.length === 2 && method === "GET") {
       if (!user) return unauthorized();
-      if (user.role !== "Staff" || !user.department) return forbidden();
+      if (!hasPermission(user, "viewAssignedItems") || !user.department) return forbidden();
       const assigned = state.listings.filter((item) => item.assignedOffice === user.department && !item.hidden).map((item) => ({ ...publicListing(item), listingId: item.id }));
       return json({ items: assigned });
     }
@@ -381,7 +391,9 @@ export function createApiHandler(options: { demoAuthEnabled: boolean; sessionSec
       if (!user) return unauthorized();
       const listing = state.listings.find((item) => item.id === Number(parts[2]));
       if (!listing) return json({ error: "Item not found." }, 404);
-      if (user.role !== "Admin" && (user.role !== "Staff" || !user.department || listing.assignedOffice !== user.department)) return forbidden();
+      const canManageAssignment = hasPermission(user, "manageAssignedCustody") &&
+        Boolean(user.department) && listing.assignedOffice === user.department;
+      if (!canManageAssignment && !hasPermission(user, "moderateListings")) return forbidden();
       const body = await parseBody(request);
       const allowedStatuses = ["Received", "Stored", "Returned", "Transferred"];
       if (!body || !allowedStatuses.includes(String(body.status))) return invalidBody();
@@ -393,7 +405,7 @@ export function createApiHandler(options: { demoAuthEnabled: boolean; sessionSec
 
     if (parts[0] === "admin" && parts[1] === "overview" && method === "GET") {
       if (!user) return unauthorized();
-      if (user.role !== "Admin") return forbidden();
+      if (!hasPermission(user, "viewAdminOverview")) return forbidden();
       return json({
         users: Array.from(state.users.values()).map(safeUser),
         listings: state.listings.map((item) => ({ ...publicListing(item), ownerId: item.ownerId, hidden: item.hidden || false })),
@@ -407,7 +419,7 @@ export function createApiHandler(options: { demoAuthEnabled: boolean; sessionSec
 
     if (parts[0] === "admin" && parts[1] === "users" && parts[2] && method === "PATCH") {
       if (!user) return unauthorized();
-      if (user.role !== "Admin") return forbidden();
+      if (!hasPermission(user, "manageUsers")) return forbidden();
       const target = state.users.get(parts[2]);
       const body = await parseBody(request);
       if (!target || !body || !campusRoles.includes(body.role as CampusRole)) return invalidBody();
@@ -423,7 +435,7 @@ export function createApiHandler(options: { demoAuthEnabled: boolean; sessionSec
 
     if (parts[0] === "admin" && parts[1] === "listings" && parts[2] && method === "PATCH") {
       if (!user) return unauthorized();
-      if (user.role !== "Admin") return forbidden();
+      if (!hasPermission(user, "moderateListings")) return forbidden();
       const listing = state.listings.find((item) => item.id === Number(parts[2]));
       const body = await parseBody(request);
       if (!listing || !body) return invalidBody();
@@ -444,7 +456,7 @@ export function createApiHandler(options: { demoAuthEnabled: boolean; sessionSec
 
     if (parts[0] === "admin" && parts[1] === "config" && method === "PATCH") {
       if (!user) return unauthorized();
-      if (user.role !== "Admin") return forbidden();
+      if (!hasPermission(user, "managePortalSettings")) return forbidden();
       const body = await parseBody(request);
       const validList = (value: unknown) => Array.isArray(value) && value.length > 0 && value.length <= 30 &&
         value.every((item) => validString(item, 50)) && new Set(value.map((item) => String(item).trim().toLowerCase())).size === value.length;
@@ -458,7 +470,7 @@ export function createApiHandler(options: { demoAuthEnabled: boolean; sessionSec
 
     if (parts[0] === "admin" && parts[1] === "claims" && parts[2] && method === "PATCH") {
       if (!user) return unauthorized();
-      if (user.role !== "Admin") return forbidden();
+      if (!hasPermission(user, "moderateClaims")) return forbidden();
       const claim = state.claims.find((item) => item.id === Number(parts[2]));
       const body = await parseBody(request);
       if (!claim || !body || !["Open", "Accepted", "Declined"].includes(String(body.status))) return invalidBody();

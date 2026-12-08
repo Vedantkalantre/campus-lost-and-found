@@ -28,6 +28,7 @@ import {
   Users,
   X,
 } from "lucide-react";
+import { hasPermission } from "../shared/permissions";
 import { apiPost, apiRequest, type CampusRole, type DemoUser, type Listing, type ListingType, type UserActivity } from "./api";
 
 type Page = "home" | "browse" | "about" | "dashboard" | "admin";
@@ -51,11 +52,17 @@ function scrollToTop() {
 }
 
 function pageFromPath(pathname: string): Page {
+  if (/^\/listing\/\d+$/.test(pathname)) return "browse";
   if (pathname === "/browse") return "browse";
   if (pathname === "/about") return "about";
   if (pathname === "/dashboard") return "dashboard";
   if (pathname === "/admin") return "admin";
   return "home";
+}
+
+function listingIdFromPath(pathname: string) {
+  const match = pathname.match(/^\/listing\/(\d+)$/);
+  return match ? Number(match[1]) : null;
 }
 
 function pathForPage(page: Page) {
@@ -72,7 +79,7 @@ function App() {
   const [user, setUser] = useState<DemoUser | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [signInOpen, setSignInOpen] = useState(false);
-  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [selectedId, setSelectedId] = useState<number | null>(() => listingIdFromPath(window.location.pathname));
   const [reportType, setReportType] = useState<ListingType>("Lost");
   const [reportOpen, setReportOpen] = useState(false);
   const [pendingReport, setPendingReport] = useState<ListingType | null>(null);
@@ -95,28 +102,37 @@ function App() {
     setLoadError("");
   }
 
+  async function refreshSession() {
+    const result = await apiRequest<{ user: DemoUser | null }>("/api/auth/session");
+    setUser(result.user);
+    return result.user;
+  }
+
   useEffect(() => {
     const load = async () => {
-      try {
-        const [session] = await Promise.all([
-          apiRequest<{ user: DemoUser | null }>("/api/auth/session"),
-          refreshListings(),
-        ]);
-        setUser(session.user);
-      } catch {
-        setLoadError("We couldn't load the community board. Check your connection and try again.");
-      } finally {
-        setAuthLoading(false);
-        setListingsLoading(false);
-      }
+      const [sessionResult, listingsResult] = await Promise.allSettled([
+        refreshSession(),
+        refreshListings(),
+      ]);
+      if (sessionResult.status === "rejected") setUser(null);
+      if (listingsResult.status === "rejected") setLoadError("We couldn't load the community board. Check your connection and try again.");
+      setAuthLoading(false);
+      setListingsLoading(false);
     };
     void load();
     const handlePopState = () => {
       setPage(pageFromPath(window.location.pathname));
-      setSelectedId(null);
+      setSelectedId(listingIdFromPath(window.location.pathname));
+    };
+    const handleFocus = () => {
+      void refreshSession().catch(() => notify("We couldn't refresh your sign-in state. Reload the page before using protected actions."));
     };
     window.addEventListener("popstate", handlePopState);
-    return () => window.removeEventListener("popstate", handlePopState);
+    window.addEventListener("focus", handleFocus);
+    return () => {
+      window.removeEventListener("popstate", handlePopState);
+      window.removeEventListener("focus", handleFocus);
+    };
   }, []);
 
   const selectedListing = listings.find((listing) => listing.id === selectedId);
@@ -129,7 +145,8 @@ function App() {
       .filter((listing) => {
         if (dateFilter === "Any time") return true;
         const days = dateFilter === "Past week" ? 7 : 30;
-        return (now.getTime() - new Date(`${listing.date}T12:00:00`).getTime()) / 86400000 <= days;
+        const ageInDays = (now.getTime() - new Date(`${listing.date}T12:00:00`).getTime()) / 86400000;
+        return ageInDays >= 0 && ageInDays <= days;
       })
       .filter((listing) => `${listing.name} ${listing.category} ${listing.location} ${listing.description}`.toLowerCase().includes(query.toLowerCase()))
       .sort((a, b) => sortNewest ? b.date.localeCompare(a.date) : a.date.localeCompare(b.date));
@@ -140,6 +157,15 @@ function App() {
     if (window.location.pathname !== path) window.history.pushState({}, "", path);
     setPage(nextPage);
     setSelectedId(null);
+    setMobileMenuOpen(false);
+    scrollToTop();
+  }
+
+  function openListing(id: number) {
+    const path = `/listing/${id}`;
+    if (window.location.pathname !== path) window.history.pushState({}, "", path);
+    setPage("browse");
+    setSelectedId(id);
     setMobileMenuOpen(false);
     scrollToTop();
   }
@@ -204,14 +230,20 @@ function App() {
       type: reportType,
       ...(data.get("onBehalfOf") ? { onBehalfOf: String(data.get("onBehalfOf")).trim() } : {}),
     });
-    await refreshListings();
+    if (!result.listing.hidden) {
+      setListings((current) => [result.listing, ...current.filter((listing) => listing.id !== result.listing.id)]);
+    }
     setTypeFilter("All");
     setCategoryFilter("All categories");
     setLocationFilter("All campus locations");
     setDateFilter("Any time");
     setQuery("");
-    navigate("browse");
-    setSelectedId(result.listing.id);
+    if (result.listing.hidden) {
+      navigate("dashboard");
+      notify("Your report was submitted and is waiting for admin review.");
+    } else {
+      openListing(result.listing.id);
+    }
   }
 
   function showBrowse(filter: "All" | ListingType = "All") {
@@ -237,8 +269,8 @@ function App() {
             <button className={page === "home" && !selectedListing ? "nav-link active" : "nav-link"} onClick={() => navigate("home")}>Home</button>
             <button className={page === "browse" ? "nav-link active" : "nav-link"} onClick={() => showBrowse()}>Browse items</button>
             <button className={page === "about" ? "nav-link active" : "nav-link"} onClick={() => navigate("about")}>How it works</button>
-            {user && <button className={page === "dashboard" ? "nav-link active" : "nav-link"} onClick={() => navigate("dashboard")}>My dashboard</button>}
-            {user?.role === "Admin" && <button className={page === "admin" ? "nav-link active" : "nav-link"} onClick={() => navigate("admin")}>Admin</button>}
+            {hasPermission(user, "viewOwnActivity") && <button className={page === "dashboard" ? "nav-link active" : "nav-link"} onClick={() => navigate("dashboard")}>My dashboard</button>}
+            {hasPermission(user, "viewAdminOverview") && <button className={page === "admin" ? "nav-link active" : "nav-link"} onClick={() => navigate("admin")}>Admin</button>}
             <div className="mobile-nav-actions">
               {user && <span className="mobile-role-label">Signed in as {user.role} · demo</span>}
               <button className="button button-outline" onClick={() => openReport("Lost")}>Report lost</button>
@@ -264,9 +296,9 @@ function App() {
         ) : listingsLoading ? (
           <div className="container loading-state" role="status">Loading the community board…</div>
         ) : page === "dashboard" ? (
-          user ? <DashboardPage user={user} categories={categoryOptions} locations={locationOptions} onNotify={notify} onRefresh={refreshListings} onReport={openReport} /> : <ForbiddenPage signedIn={false} onSignIn={() => setSignInOpen(true)} onHome={() => navigate("home")} />
+          hasPermission(user, "viewOwnActivity") && user ? <DashboardPage user={user} categories={categoryOptions} locations={locationOptions} onNotify={notify} onRefresh={refreshListings} onReport={openReport} /> : <ForbiddenPage signedIn={Boolean(user)} onSignIn={() => setSignInOpen(true)} onHome={() => navigate("home")} />
         ) : page === "admin" ? (
-          user?.role === "Admin" ? <AdminPage onNotify={notify} onRefresh={refreshListings} /> : <ForbiddenPage signedIn={Boolean(user)} onSignIn={() => setSignInOpen(true)} onHome={() => navigate("home")} />
+          hasPermission(user, "viewAdminOverview") ? <AdminPage onNotify={notify} onRefresh={refreshListings} onSessionRefresh={refreshSession} /> : <ForbiddenPage signedIn={Boolean(user)} onSignIn={() => setSignInOpen(true)} onHome={() => navigate("home")} />
         ) : selectedListing ? (
           <DetailView
             listing={selectedListing}
@@ -274,11 +306,13 @@ function App() {
             claimPrompt={claimPromptId === selectedListing.id}
             onClaimPromptHandled={() => setClaimPromptId(null)}
             onRequireSignIn={() => { setPendingClaimId(selectedListing.id); setSignInOpen(true); }}
-            onBack={() => setSelectedId(null)}
+            onBack={() => navigate("browse")}
             onNotify={notify}
           />
+        ) : selectedId !== null ? (
+          <section className="container empty-state"><h2>This listing is no longer available</h2><p>It may have been removed or is not part of the current demo board.</p><button className="button button-outline" onClick={() => navigate("browse")}>Back to listings</button></section>
         ) : page === "home" ? (
-          <HomePage listings={listings} onBrowse={showBrowse} onReport={openReport} onSelect={setSelectedId} onAbout={() => navigate("about")} />
+          <HomePage listings={listings} onBrowse={showBrowse} onReport={openReport} onSelect={openListing} onAbout={() => navigate("about")} />
         ) : page === "browse" ? (
           <BrowsePage
             listings={filteredListings}
@@ -297,7 +331,7 @@ function App() {
             onDate={setDateFilter}
             sortNewest={sortNewest}
             onSort={() => setSortNewest((current) => !current)}
-            onSelect={setSelectedId}
+            onSelect={openListing}
             onReport={openReport}
           />
         ) : (
@@ -572,7 +606,7 @@ function ReportModal({ type, user, categories: categoryChoices, locations: locat
             <label htmlFor="item-name">What is it called? <span className="required">*</span><input id="item-name" name="itemName" required maxLength={70} placeholder="e.g. Navy blue backpack" /></label>
             <div className="form-row"><label htmlFor="item-category">Category <span className="required">*</span><select id="item-category" name="category" required>{categoryChoices.map((category) => <option key={category}>{category}</option>)}</select></label><label htmlFor="item-date">{type === "Lost" ? "Date last seen" : "Date found"} <span className="required">*</span><input id="item-date" name="date" type="date" required max={dateDaysAgo(0)} defaultValue={dateDaysAgo(0)} /></label></div>
             <label htmlFor="item-location">Approximate campus location <span className="required">*</span><select id="item-location" name="location" required>{locationChoices.map((location) => <option key={location}>{location}</option>)}</select></label>
-            {user?.role === "Teacher" && <label htmlFor="on-behalf-of">Reporting on behalf of a class or department <span>(optional)</span><input id="on-behalf-of" name="onBehalfOf" maxLength={80} placeholder="e.g. BSc CS — Division A" /></label>}
+            {hasPermission(user, "submitOnBehalf") && <label htmlFor="on-behalf-of">Reporting on behalf of a class or department <span>(optional)</span><input id="on-behalf-of" name="onBehalfOf" maxLength={80} placeholder="e.g. BSc CS — Division A" /></label>}
             <label htmlFor="item-description">A short description <span className="required">*</span><textarea id="item-description" name="description" required minLength={10} maxLength={280} rows={3} placeholder="Share visible details, but keep one identifying detail to yourself." /></label>
             <div className="form-privacy"><ShieldCheck size={16} /><span>Don't add phone numbers, email addresses, student IDs, or a home address. Reports are kept only in temporary demo server memory and aren't durably shared.</span></div>
             {formError && <p className="form-error" role="alert">{formError}</p>}
@@ -589,7 +623,7 @@ function AboutPage({ onBrowse, onReport }: { onBrowse: () => void; onReport: (ty
     <section className="about-page container">
       <div className="about-hero"><span className="section-kicker">GOOD THINGS COME AROUND</span><h1>A small campus kindness<br /><span>can mean a lot.</span></h1><p>Lost &amp; Found is a demo community board for helping belongings make their way back to the people who miss them.</p><button className="button button-primary button-large" onClick={onBrowse}>Explore the board <ArrowRight size={17} /></button><div className="about-doodle">🤝</div></div>
       <div className="about-columns"><div className="about-main"><span className="section-kicker">A FEW THINGS TO KNOW</span><h2>Make a safe, thoughtful return.</h2><div className="safety-list"><article><span className="safety-icon"><Eye size={18} /></span><div><h3>Keep one detail to yourself</h3><p>If you've lost an item, don't share every identifying detail in your post. Ask anyone claiming it to describe a unique mark or feature privately.</p></div></article><article><span className="safety-icon"><MapPin size={18} /></span><div><h3>Choose a public campus spot</h3><p>Arrange handoffs somewhere familiar and busy. Let a friend know if you're meeting someone you don't know.</p></div></article><article><span className="safety-icon"><ShieldCheck size={18} /></span><div><h3>Valuables deserve extra care</h3><p>For valuable items, IDs, or anything sensitive, hand it to campus security or the appropriate university office rather than arranging a private exchange.</p></div></article><article><span className="safety-icon"><Heart size={18} /></span><div><h3>Be kind, and don't overshare</h3><p>Never post passwords, student ID numbers, financial information, home addresses, or your personal phone number.</p></div></article></div></div>
-        <aside className="about-aside"><div className="faq-card"><span className="section-kicker">GOOD TO KNOW</span><h3>Is a listing verified?</h3><p>No. Posts are community-submitted and aren't independently verified. Confirm ownership using details not visible in the post.</p><hr /><h3>Can I contact the poster?</h3><p>This demo has no messaging or backend. In production, use a private in-app claim flow—never publish contact details on the board.</p><hr /><h3>Will my report stay here?</h3><p>Not in this demo. Posts are kept only in the current page session and disappear on refresh.</p></div><div className="faq-card faq-cta"><Coffee size={22} /><h3>See something out there?</h3><p>Every found item is a chance to make someone's day.</p><button className="text-button" onClick={() => onReport("Found")}>Share a found item <ArrowRight size={15} /></button></div></aside></div>
+        <aside className="about-aside"><div className="faq-card"><span className="section-kicker">GOOD TO KNOW</span><h3>Is a listing verified?</h3><p>No. Posts are community-submitted and aren't independently verified. Confirm ownership using details not visible in the post.</p><hr /><h3>Can I contact the poster?</h3><p>The demo includes a private claim flow when demo sign-in is enabled. No personal contact details are published; a real campus sign-in service is not configured on this deployment.</p><hr /><h3>Will my report stay here?</h3><p>No. Demo records are stored in temporary server memory, are not shared reliably across serverless instances, and may disappear. A persistent database is needed for production.</p></div><div className="faq-card faq-cta"><Coffee size={22} /><h3>See something out there?</h3><p>Every found item is a chance to make someone's day.</p><button className="text-button" onClick={() => onReport("Found")}>Share a found item <ArrowRight size={15} /></button></div></aside></div>
     </section>
   );
 }
@@ -617,10 +651,16 @@ function SignInModal({ onClose, onSignIn }: { onClose: () => void; onSignIn: (ac
   const [accounts, setAccounts] = useState<DemoUser[]>([]);
   const [loadingAccounts, setLoadingAccounts] = useState(true);
   const [accountError, setAccountError] = useState("");
+  const [signInUnavailable, setSignInUnavailable] = useState(false);
   useEffect(() => {
-    apiRequest<{ accounts: DemoUser[] }>("/api/auth/demo-accounts")
-      .then((result) => setAccounts(result.accounts))
-      .catch((error: unknown) => setAccountError(error instanceof Error ? error.message : "Demo accounts are unavailable."))
+    apiRequest<{ accounts: DemoUser[]; enabled?: boolean }>("/api/auth/demo-accounts")
+      .then((result) => {
+        setAccounts(result.accounts);
+        setSignInUnavailable(result.enabled === false);
+      })
+      .catch((error: unknown) => {
+        setAccountError(error instanceof Error ? error.message : "Demo accounts are unavailable.");
+      })
       .finally(() => setLoadingAccounts(false));
   }, []);
   useEffect(() => {
@@ -654,7 +694,7 @@ function SignInModal({ onClose, onSignIn }: { onClose: () => void; onSignIn: (ac
     <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
       <section className="report-modal signin-modal" role="dialog" aria-modal="true" aria-labelledby="signin-title">
         <button className="modal-close" onClick={onClose} aria-label="Close sign in"><X size={19} /></button>
-        <div className="modal-heading"><span className="section-kicker">DEMO ACCOUNT ACCESS</span><h2 id="signin-title">Choose a demo account.</h2><p>Each account has one server-assigned demo role. Account selection is only a prototype convenience and does not verify campus membership.</p></div>
+        <div className="modal-heading"><span className="section-kicker">{signInUnavailable ? "SIGN-IN NOT CONFIGURED" : "DEMO ACCOUNT ACCESS"}</span><h2 id="signin-title">{signInUnavailable ? "Campus sign-in isn’t available yet." : "Choose a demo account."}</h2><p>{signInUnavailable ? "Demo sign-in is disabled on this deployment. A campus-approved identity provider and trusted role provisioning must be configured before users can sign in." : "Each account has one server-assigned demo role. Account selection is only a prototype convenience and does not verify campus membership."}</p></div>
         <div className="demo-account-list">
           {loadingAccounts && <p className="loading-state" role="status">Loading demo accounts…</p>}
           {accountError && <p className="form-error" role="alert">{accountError}</p>}
@@ -662,7 +702,7 @@ function SignInModal({ onClose, onSignIn }: { onClose: () => void; onSignIn: (ac
             <span className="demo-account-icon"><UserRound size={17} /></span><span className="demo-account-copy"><strong>{account.displayName}</strong><small>{account.role === "Teacher" ? "Student features + class reports" : account.role === "Staff" ? "Assigned lost-property desk items" : account.role === "Admin" ? "Moderation and role management" : "Personal reports and claims"}</small></span><span className="role-pill">{account.role}</span>{busyAccount === account.id ? <span className="account-loading">…</span> : <ArrowRight size={16} />}
           </button>)}
         </div>
-        <div className="form-privacy"><ShieldCheck size={16} /><span>Sign-in is enforced by a server-issued, HTTP-only demo session cookie. Demo data and roles are temporary and not suitable for production authorization.</span></div>
+        {!signInUnavailable && <div className="form-privacy"><ShieldCheck size={16} /><span>Sign-in is enforced by a server-issued, HTTP-only demo session cookie. Demo data and roles are temporary and not suitable for production authorization.</span></div>}
       </section>
     </div>
   );
@@ -740,7 +780,7 @@ function DashboardPage({ user, categories: categoryChoices, locations: locationC
     try {
       const result = await apiRequest<UserActivity>("/api/activity");
       setActivity(result);
-      if (user.role === "Staff") {
+      if (hasPermission(user, "viewAssignedItems")) {
         const assigned = await apiRequest<{ items: Listing[] }>("/api/staff/assigned");
         setAssignedItems(assigned.items);
       }
@@ -755,7 +795,11 @@ function DashboardPage({ user, categories: categoryChoices, locations: locationC
   async function updateOwnListing(id: number, body: Record<string, string>) {
     setWorkingId(id);
     try {
-      await apiPost(`/api/listings/${id}`, body, "PATCH");
+      if (hasPermission(user, "manageAssignedCustody") && assignedItems.some((item) => item.id === id) && body.status) {
+        await apiPost(`/api/staff/items/${id}/status`, { status: body.status });
+      } else {
+        await apiPost(`/api/listings/${id}`, body, "PATCH");
+      }
       await Promise.all([loadActivity(), onRefresh()]);
       onNotify("Your report status has been updated.");
     } catch (requestError) {
@@ -808,8 +852,8 @@ function DashboardPage({ user, categories: categoryChoices, locations: locationC
         <section className="dashboard-panel"><div className="panel-heading"><div><span className="section-kicker">PERSONAL ACTIVITY</span><h2>My reports</h2></div><button className="text-button" onClick={() => onReport("Found")}>Report a found item <ArrowRight size={14} /></button></div>
           {activity?.reports.length ? <div className="manage-list">{activity.reports.map((report) => <OwnReportRow key={report.id} report={report} categories={categoryChoices} locations={locationChoices} working={workingId === report.id} onSave={(id, body) => void updateOwnListing(id, body)} onStatus={(id, status) => void updateOwnListing(id, { status })} onDelete={(id) => void deleteOwnListing(id)} />)}</div> : <div className="dashboard-empty"><p>You haven’t posted a report yet.</p><button className="button button-outline" onClick={() => onReport("Lost")}>Report something lost</button></div>}
         </section>
-        {user.role === "Teacher" && <section className="dashboard-panel role-work-panel"><div className="panel-heading"><div><span className="section-kicker">TEACHER WORKSPACE</span><h2>Class &amp; department reports</h2></div><BookOpenCheck size={20} /></div><p>Use “New report” to submit on behalf of a class or department. Individual review assignments are not configured in this prototype.</p></section>}
-        {user.role === "Staff" && <section className="dashboard-panel role-work-panel"><div className="panel-heading"><div><span className="section-kicker">ASSIGNED TO {user.department?.toUpperCase()}</span><h2>Items in your care</h2></div><Archive size={20} /></div>
+        {hasPermission(user, "submitOnBehalf") && <section className="dashboard-panel role-work-panel"><div className="panel-heading"><div><span className="section-kicker">TEACHER WORKSPACE</span><h2>Class &amp; department reports</h2></div><BookOpenCheck size={20} /></div><p>Use “New report” to submit on behalf of a class or department. Individual review assignments are not configured in this prototype.</p></section>}
+        {hasPermission(user, "viewAssignedItems") && <section className="dashboard-panel role-work-panel"><div className="panel-heading"><div><span className="section-kicker">ASSIGNED TO {user.department?.toUpperCase()}</span><h2>Items in your care</h2></div><Archive size={20} /></div>
           {assignedItems.length ? <div className="manage-list">{assignedItems.map((item) => <article className="manage-row staff-row" key={item.id}><span className={`manage-emoji ${item.color}`}>{item.emoji}</span><div className="manage-copy"><strong>{item.name}</strong><span>{item.location} · {formatDate(item.date)}</span><small>Current status: {item.status}</small></div><label className="visually-hidden" htmlFor={`custody-${item.id}`}>Update {item.name} custody status</label><select id={`custody-${item.id}`} disabled={workingId === item.id} value={item.status} onChange={(event) => void updateCustodyStatus(item.id, event.target.value)}>{Array.from(new Set([item.status, "Received", "Stored", "Returned", "Transferred"])).map((status) => <option key={status}>{status}</option>)}</select></article>)}</div> : <p className="dashboard-empty">No items are currently assigned to this office.</p>}
           <p className="demo-form-note">Staff actions are restricted to this demo office’s assigned items and recorded in the temporary audit log.</p>
         </section>}
@@ -860,7 +904,11 @@ function AdminListingRow({ item, categories: categoryChoices, locations: locatio
   </>;
 }
 
-function AdminPage({ onNotify, onRefresh }: { onNotify: (message: string) => void; onRefresh: () => Promise<void> }) {
+function AdminPage({ onNotify, onRefresh, onSessionRefresh }: {
+  onNotify: (message: string) => void;
+  onRefresh: () => Promise<void>;
+  onSessionRefresh: () => Promise<DemoUser | null>;
+}) {
   const [overview, setOverview] = useState<AdminOverview | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -911,7 +959,7 @@ function AdminPage({ onNotify, onRefresh }: { onNotify: (message: string) => voi
       <div className="dashboard-heading"><div><span className="section-kicker">RESTRICTED WORKSPACE <span className="demo-tag">ADMIN DEMO</span></span><h1>Administration.</h1><p>User, listing, claim, and settings actions are authorized by server-side role checks.</p></div><span className="role-pill role-pill-large">Admin</span></div>
       <div className="dashboard-stats"><div><span>Demo users</span><strong>{overview.users.length}</strong></div><div><span>Listings</span><strong>{overview.listings.length}</strong></div><div><span>Claims</span><strong>{overview.claims.length}</strong></div><div><span>Audit entries</span><strong>{overview.audit.length}</strong></div></div>
       <section className="dashboard-panel"><div className="panel-heading"><div><span className="section-kicker">ROLE PROVISIONING · DEMO ONLY</span><h2>Manage demo accounts</h2></div><Users size={20} /></div><p className="panel-explainer">Production roles must come from a trusted identity provider or server-managed admin process—not from account self-selection.</p>
-        <div className="manage-list">{overview.users.map((account) => <article className="manage-row admin-user-row" key={account.id}><span className="manage-emoji mint"><UserRound size={19} /></span><div className="manage-copy"><strong>{account.displayName}</strong><span>{account.id}{account.department ? ` · ${account.department}` : ""}</span></div><label className="visually-hidden" htmlFor={`role-${account.id}`}>Set role for {account.displayName}</label><select id={`role-${account.id}`} value={account.role} disabled={working === account.id} onChange={(event) => void adminAction(account.id, () => apiPost(`/api/admin/users/${account.id}`, { role: event.target.value }, "PATCH"))}>{(["Student", "Teacher", "Staff", "Admin"] as CampusRole[]).map((role) => <option key={role}>{role}</option>)}</select></article>)}</div>
+        <div className="manage-list">{overview.users.map((account) => <article className="manage-row admin-user-row" key={account.id}><span className="manage-emoji mint"><UserRound size={19} /></span><div className="manage-copy"><strong>{account.displayName}</strong><span>{account.id}{account.department ? ` · ${account.department}` : ""}</span></div><label className="visually-hidden" htmlFor={`role-${account.id}`}>Set role for {account.displayName}</label><select id={`role-${account.id}`} value={account.role} disabled={working === account.id} onChange={(event) => void adminAction(account.id, () => apiPost(`/api/admin/users/${account.id}`, { role: event.target.value }, "PATCH")).then(() => onSessionRefresh()).catch((error: unknown) => onNotify(error instanceof Error ? error.message : "The session role could not be refreshed."))}>{(["Student", "Teacher", "Staff", "Admin"] as CampusRole[]).map((role) => <option key={role}>{role}</option>)}</select></article>)}</div>
       </section>
       <section className="dashboard-panel"><div className="panel-heading"><div><span className="section-kicker">COMMUNITY BOARD</span><h2>Review listings</h2></div><EyeOff size={20} /></div>
         <div className="manage-list">{overview.listings.map((item) => <AdminListingRow key={item.id} item={item} categories={overview.categories} locations={overview.locations} working={working === `listing-${item.id}` || working === `delete-${item.id}`} onSave={(id, body) => void adminAction(`listing-${id}`, () => apiPost(`/api/admin/listings/${id}`, body, "PATCH"))} onToggle={() => void adminAction(`listing-${item.id}`, () => apiPost(`/api/admin/listings/${item.id}`, { action: item.hidden ? "restore" : "hide" }, "PATCH"))} onRemove={() => void adminAction(`delete-${item.id}`, () => apiPost(`/api/listings/${item.id}`, undefined, "DELETE"))} />)}</div>

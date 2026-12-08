@@ -1,4 +1,6 @@
-export type CampusRole = "Student" | "Teacher" | "Staff" | "Admin";
+import type { CampusRole } from "../shared/permissions";
+
+export type { CampusRole } from "../shared/permissions";
 export type ListingType = "Lost" | "Found";
 export type DemoUser = {
   id: string;
@@ -36,6 +38,13 @@ export type UserActivity = {
   }>;
 };
 
+export class ApiRequestError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = "ApiRequestError";
+  }
+}
+
 export async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
     ...init,
@@ -46,7 +55,7 @@ export async function apiRequest<T>(path: string, init?: RequestInit): Promise<T
     },
   });
   const payload = await response.json().catch(() => ({})) as T & { error?: string };
-  if (!response.ok) throw new Error(payload.error || `Request failed (${response.status}).`);
+  if (!response.ok) throw new ApiRequestError(payload.error || `Request failed (${response.status}).`, response.status);
   return payload;
 }
 
